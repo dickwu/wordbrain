@@ -98,7 +98,8 @@ pub async fn learning_stats_on_conn(
     let mut rows = conn
         .query(
             "SELECT COALESCE(state_source, 'manual'), COUNT(*) \
-               FROM words WHERE state = 'known' \
+               FROM words w WHERE state = 'known' \
+                AND NOT EXISTS (SELECT 1 FROM known_names kn WHERE kn.name = w.lemma) \
               GROUP BY COALESCE(state_source, 'manual') \
               ORDER BY COUNT(*) DESC",
             (),
@@ -289,7 +290,9 @@ mod tests {
         .await
         .unwrap();
 
-        let stats = learning_stats_on_conn(&conn, 7, 0, MS_PER_DAY).await.unwrap();
+        let stats = learning_stats_on_conn(&conn, 7, 0, MS_PER_DAY)
+            .await
+            .unwrap();
         assert_eq!(stats.unknown_count, 1, "london excluded via known_names");
         assert_eq!(stats.learning_count, 1);
         assert_eq!(stats.known_count, 2);
@@ -321,10 +324,7 @@ mod tests {
         assert_eq!(counts, vec![0, 1, 2], "oldest → newest");
         assert_eq!(stats.reviews_today, 2);
         // Bucket starts land on local midnights (UTC-shifted).
-        assert_eq!(
-            stats.reviews_by_day[2].day_start_ms,
-            day100_local_start_utc
-        );
+        assert_eq!(stats.reviews_by_day[2].day_start_ms, day100_local_start_utc);
     }
 
     #[tokio::test]
@@ -361,8 +361,13 @@ mod tests {
             .unwrap();
         }
 
-        let stats = learning_stats_on_conn(&conn, 7, 0, MS_PER_DAY).await.unwrap();
-        assert_eq!(stats.documents_total, 2, "doc + book roots; chapter is a child");
+        let stats = learning_stats_on_conn(&conn, 7, 0, MS_PER_DAY)
+            .await
+            .unwrap();
+        assert_eq!(
+            stats.documents_total, 2,
+            "doc + book roots; chapter is a child"
+        );
         assert_eq!(stats.stories_total, 1);
         assert_eq!(stats.writing_total, 1);
     }

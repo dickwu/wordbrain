@@ -32,9 +32,9 @@ pub struct WordRecord {
 }
 
 /// Filter accepted by [`list_words_on_conn`]. All fields are optional; an
-/// absent / empty `states` defaults to `('known', 'learning')`. `'unknown'`
-/// is silently dropped from `states` to prevent scope leak — the Words tab
-/// only ever renders known / learning rows.
+/// absent / empty `states` defaults to every user-visible vocabulary state.
+/// Unknown rows are selectable so the Words tab and Learning funnel use the
+/// same state boundaries.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListWordsFilter {
@@ -192,23 +192,30 @@ pub async fn list_words_on_conn(
     filter: &ListWordsFilter,
 ) -> DbResult<Vec<WordRecord>> {
     // --- states -----------------------------------------------------------
-    // Default is known + learning; 'unknown' is silently dropped even if
-    // the caller supplied it (AC contract: the Words tab never shows
-    // state='unknown').
+    // Default is all three vocabulary states. Invalid values are ignored so a
+    // stale frontend cannot widen the SQL predicate beyond the state enum.
     let state_values: Vec<String> = match &filter.states {
         Some(raw) if !raw.is_empty() => {
             let filtered: Vec<String> = raw
                 .iter()
-                .filter(|s| s.as_str() != "unknown")
+                .filter(|s| matches!(s.as_str(), "known" | "learning" | "unknown"))
                 .cloned()
                 .collect();
             if filtered.is_empty() {
-                vec!["known".to_string(), "learning".to_string()]
+                vec![
+                    "known".to_string(),
+                    "learning".to_string(),
+                    "unknown".to_string(),
+                ]
             } else {
                 filtered
             }
         }
-        _ => vec!["known".to_string(), "learning".to_string()],
+        _ => vec![
+            "known".to_string(),
+            "learning".to_string(),
+            "unknown".to_string(),
+        ],
     };
 
     // --- sources ----------------------------------------------------------
@@ -335,8 +342,10 @@ pub async fn bulk_unmark_known(lemmas: &[String]) -> DbResult<u64> {
 /// are accepted; anything else returns an `Err` (surfaces as a plain string
 /// at the IPC boundary, matching project convention).
 ///
-/// Moving to `'known'` stamps `marked_known_at = now_ms()`; moving away
-/// from `'known'` clears both `state_source` and `marked_known_at`.
+/// Moving to `'known'` is an explicit user action: it stamps
+/// `marked_known_at = now_ms()` and records `state_source='manual'`.
+/// Moving away from `'known'` clears both `state_source` and
+/// `marked_known_at`.
 pub async fn set_word_state_on_conn(conn: &Connection, lemma: &str, state: &str) -> DbResult<()> {
     if !matches!(state, "known" | "learning" | "unknown") {
         return Err(format!("invalid word state: {state}").into());
@@ -346,6 +355,7 @@ pub async fn set_word_state_on_conn(conn: &Connection, lemma: &str, state: &str)
         conn.execute(
             "UPDATE words \
                 SET state = 'known', \
+                    state_source = 'manual', \
                     marked_known_at = ?2, \
                     updated_at = ?2 \
               WHERE lemma = ?1",
@@ -434,7 +444,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_words_returns_both_known_and_learning_by_default() {
+    async fn list_words_returns_all_vocabulary_states_by_default() {
         let conn = setup_db().await;
         seed_word(&conn, "alpha", "known", Some("seed_freq")).await;
         seed_word(&conn, "bravo", "learning", Some("manual")).await;
@@ -444,7 +454,7 @@ mod tests {
             .await
             .unwrap();
         let lemmas: Vec<&str> = rows.iter().map(|r| r.lemma.as_str()).collect();
-        assert_eq!(lemmas, vec!["alpha", "bravo"]);
+        assert_eq!(lemmas, vec!["alpha", "bravo", "charlie"]);
     }
 
     #[tokio::test]
@@ -511,7 +521,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_words_excludes_unknown_state_even_if_requested() {
+    async fn list_words_filters_by_state_unknown_only() {
         let conn = setup_db().await;
         seed_word(&conn, "alpha", "known", Some("manual")).await;
         seed_word(&conn, "bravo", "unknown", None).await;
@@ -519,17 +529,14 @@ mod tests {
         let rows = list_words_on_conn(
             &conn,
             &ListWordsFilter {
-                states: Some(vec![
-                    "known".to_string(),
-                    "unknown".to_string(), // must be silently dropped
-                ]),
+                states: Some(vec!["unknown".to_string()]),
                 ..ListWordsFilter::default()
             },
         )
         .await
         .unwrap();
         let lemmas: Vec<&str> = rows.iter().map(|r| r.lemma.as_str()).collect();
-        assert_eq!(lemmas, vec!["alpha"]);
+        assert_eq!(lemmas, vec!["bravo"]);
     }
 
     #[tokio::test]
@@ -681,21 +688,23 @@ mod tests {
         assert_eq!(source, None);
         assert_eq!(marked, None);
 
-        // learning → known re-stamps marked_known_at.
+        // learning → known re-stamps marked_known_at as an explicit manual mark.
         set_word_state_on_conn(&conn, "alpha", "known")
             .await
             .unwrap();
         let mut rows = conn
             .query(
-                "SELECT state, marked_known_at FROM words WHERE lemma = 'alpha'",
+                "SELECT state, state_source, marked_known_at FROM words WHERE lemma = 'alpha'",
                 (),
             )
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
         let state: String = row.get(0).unwrap();
-        let marked: Option<i64> = row.get(1).unwrap();
+        let source: Option<String> = row.get(1).unwrap();
+        let marked: Option<i64> = row.get(2).unwrap();
         assert_eq!(state, "known");
+        assert_eq!(source.as_deref(), Some("manual"));
         assert!(marked.is_some());
     }
 

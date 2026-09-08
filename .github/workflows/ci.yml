@@ -21,6 +21,10 @@ jobs:
         with:
           bun-version: latest
 
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
@@ -45,6 +49,17 @@ jobs:
       - name: Vitest
         run: bun run test
 
+      - name: TypeScript check
+        run: bunx tsc --noEmit
+
+      - name: Release script regression
+        if: runner.os == 'Linux'
+        run: python3 scripts/test_publish.py
+
+      - name: Rust formatting
+        working-directory: src-tauri
+        run: cargo fmt --check
+
       - name: Rust check
         working-directory: src-tauri
         run: cargo check --locked
@@ -57,4 +72,4 @@ jobs:
         run: bun run build
 
       - name: Tauri build sanity (debug, no bundle)
-        run: bun run tauri build --debug --no-bundle
+        run: bun run tauri build --debug --no-bundle -- --locked

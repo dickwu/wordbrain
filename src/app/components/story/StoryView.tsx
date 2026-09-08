@@ -9,7 +9,7 @@ import {
   Empty,
   Grid,
   Popconfirm,
-  Select,
+  Input,
   Space,
   Spin,
   Tag,
@@ -36,22 +36,32 @@ import {
   regenerateStory,
   type RecentWordIpc,
   type StoryHistoryItemIpc,
+  submitStoryAnswer,
+  saveStoryExplanation,
   type StoryMaterialIpc,
 } from '@/app/lib/ipc';
+import { recoveryStorageKey } from '@/app/lib/recovery-storage';
 import { useWordStore } from '@/app/stores/wordStore';
-import { registerWordUse } from '@/app/stores/usageStore';
 import { lemmatize } from '@/app/lib/tokenizer';
 import { WordLookupModal, normalizeLookupQuery } from '@/app/components/dictionary/WordLookupModal';
 
 const { Title, Text, Paragraph } = Typography;
+const STORY_REVIEW_STORAGE_PREFIX = 'storyReview:';
+const STORY_GENERATION_STORAGE_PREFIX = 'storyGeneration:';
 
 interface BlankState {
   index: number;
-  picked: string | null;
+  attemptId: string;
+  operationId: string;
+  picked: string;
   answered: boolean;
   correct: boolean;
+  assisted: boolean;
+  choicesVisible: boolean;
   explanation: string | null;
   loadingExplanation: boolean;
+  savingAnswer: boolean;
+  error: string | null;
 }
 
 type Phase = 'idle' | 'loading_seed' | 'ready' | 'error';
@@ -70,12 +80,11 @@ interface StoryViewProps {
 }
 
 /**
- * Story Review surface. Pulls a handful of recent low-level words from
+ * Story Review surface. Pulls a handful of practice words from
  * `recent_practice_words(14, 5)`, sends them to the AI via `generate_story`
- * for a coherent paragraph with cloze blanks rendered as inline AntD Selects,
- * and fires `register_word_use(word_id, 'story_review')` on every answer
- * (correct OR wrong). Wrong answers also pull a known-words-only explanation
- * via `generate_mcq_explanation`.
+ * for a coherent paragraph with cloze blanks rendered as inline cloze controls,
+ * and persists every answer via `submit_story_answer`. It starts as free cloze;
+ * learners can reveal optional choices, which records the answer as assisted.
  *
  * The story is persisted server-side as a `materials` row with
  * `source_kind='ai_story'` so it re-appears in the Library.
@@ -157,7 +166,9 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
     setGeneratingNew(true);
     try {
       const wordIds = seed.filter((s) => selectedWordIds.has(s.id)).map((s) => s.id);
-      const result = await generateStory(wordIds);
+      const operationId = getOrCreateStoryGenerationOperation(wordIds);
+      const result = await generateStory(wordIds, operationId);
+      clearStoryGenerationOperation(wordIds);
       applyStory(result);
       await refreshHistory();
     } catch (err) {
@@ -220,6 +231,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
         if (!deleted) {
           message.warning('That story is already gone.');
         } else {
+          removeStoryReviewState(materialId);
           message.success('Story deleted.');
         }
         const rows = await refreshHistory();
@@ -255,63 +267,171 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
     }
   }, [story, applyStory, refreshHistory, message]);
 
-  /**
-   * Commit one MCQ answer: fire +1 on the target word (regardless of
-   * correctness — the spec is explicit about this), then for wrong answers
-   * pull a known-words-only explanation in the background.
-   */
-  const onAnswer = useCallback(
-    async (blankIdx: number, picked: string) => {
+  const persistBlankState = useCallback((materialId: number, next: BlankState[]) => {
+    writeStoryReviewState(materialId, next);
+  }, []);
+
+  const onFreeTextChange = useCallback(
+    (blankIdx: number, picked: string) => {
       if (!story) return;
-      const blank = story.blanks[blankIdx];
-      if (!blank) return;
+      setBlanks((prev) => {
+        const next = prev.map((b, i) => (i === blankIdx ? { ...b, picked, error: null } : b));
+        persistBlankState(story.material_id, next);
+        return next;
+      });
+    },
+    [story, persistBlankState]
+  );
 
-      const correctText = blank.options[blank.correct_index] ?? '';
-      const isCorrect = picked === correctText;
+  const onRevealChoices = useCallback(
+    (blankIdx: number) => {
+      if (!story) return;
+      setBlanks((prev) => {
+        const next = prev.map((b, i) =>
+          i === blankIdx ? { ...b, choicesVisible: true, assisted: true, error: null } : b
+        );
+        persistBlankState(story.material_id, next);
+        return next;
+      });
+    },
+    [story, persistBlankState]
+  );
 
-      setBlanks((prev) =>
-        prev.map((b, i) =>
+  const onRedoBlank = useCallback(
+    (blankIdx: number) => {
+      if (!story) return;
+      setBlanks((prev) => {
+        const next = prev.map((b, i) =>
           i === blankIdx
             ? {
-                ...b,
-                picked,
-                answered: true,
-                correct: isCorrect,
-                loadingExplanation: !isCorrect,
+                index: b.index,
+                attemptId: makeClientId('story-attempt'),
+                operationId: makeClientId('story-op'),
+                picked: '',
+                answered: false,
+                correct: false,
+                assisted: false,
+                choicesVisible: false,
+                explanation: null,
+                loadingExplanation: false,
+                savingAnswer: false,
+                error: null,
               }
             : b
-        )
+        );
+        persistBlankState(story.material_id, next);
+        return next;
+      });
+    },
+    [story, persistBlankState]
+  );
+
+  const onAnswer = useCallback(
+    async (blankIdx: number, pickedOverride?: string) => {
+      if (!story) return;
+      const blank = story.blanks[blankIdx];
+      const state = blanks[blankIdx];
+      if (!blank || !state || state.answered || state.savingAnswer) return;
+
+      const picked = (pickedOverride ?? state.picked).trim();
+      if (!picked) {
+        message.warning('Type an answer or reveal choices first.');
+        return;
+      }
+
+      const correctText = blank.options[blank.correct_index] ?? '';
+      const isCorrect =
+        picked.localeCompare(correctText, undefined, { sensitivity: 'accent' }) === 0;
+
+      setBlanks((prev) =>
+        prev.map((b, i) => (i === blankIdx ? { ...b, picked, savingAnswer: true, error: null } : b))
       );
 
       try {
-        await registerWordUse(blank.target_word_id, 'story_review');
-      } catch (err) {
-        console.warn('[wordbrain] register_word_use failed', err);
-      }
+        const outcome = await submitStoryAnswer({
+          operation_id: state.operationId,
+          attempt_id: state.attemptId,
+          material_id: story.material_id,
+          word_id: blank.target_word_id,
+          blank_index: blank.index,
+          picked,
+          correct: isCorrect,
+          assisted: state.assisted || state.choicesVisible,
+          revealed_before_answer: state.choicesVisible,
+          explanation: null,
+          duration_ms: null,
+        });
 
-      if (!isCorrect) {
-        try {
-          const knownLemmas = Array.from(known);
-          const explanation = await generateMcqExplanation(
-            blank.target_word_id,
-            picked,
-            correctText,
-            knownLemmas
+        setBlanks((prev) => {
+          const next = prev.map((b, i) =>
+            i === blankIdx
+              ? {
+                  ...b,
+                  operationId: outcome.operation_id,
+                  attemptId: outcome.attempt_id,
+                  picked: outcome.picked,
+                  answered: true,
+                  correct: outcome.correct,
+                  assisted: outcome.assisted,
+                  explanation: outcome.explanation,
+                  loadingExplanation: !outcome.correct && !outcome.explanation,
+                  savingAnswer: false,
+                  error: null,
+                }
+              : b
           );
-          setBlanks((prev) =>
-            prev.map((b, i) =>
-              i === blankIdx ? { ...b, explanation, loadingExplanation: false } : b
-            )
-          );
-        } catch (err) {
-          message.error(`generate_mcq_explanation failed: ${err}`);
-          setBlanks((prev) =>
-            prev.map((b, i) => (i === blankIdx ? { ...b, loadingExplanation: false } : b))
-          );
+          persistBlankState(story.material_id, next);
+          return next;
+        });
+
+        if (!outcome.correct && !outcome.explanation) {
+          try {
+            const knownLemmas = Array.from(known);
+            const explanation = await generateMcqExplanation(
+              blank.target_word_id,
+              outcome.picked,
+              correctText,
+              knownLemmas
+            );
+            await saveStoryExplanation(outcome.attempt_id, explanation);
+            setBlanks((prev) => {
+              const next = prev.map((b, i) =>
+                i === blankIdx ? { ...b, explanation, loadingExplanation: false, error: null } : b
+              );
+              persistBlankState(story.material_id, next);
+              return next;
+            });
+          } catch (err) {
+            message.error(`generate_mcq_explanation failed: ${err}`);
+            setBlanks((prev) => {
+              const next = prev.map((b, i) =>
+                i === blankIdx
+                  ? {
+                      ...b,
+                      loadingExplanation: false,
+                      error: 'Answer saved. Explanation is still unavailable.',
+                    }
+                  : b
+              );
+              persistBlankState(story.material_id, next);
+              return next;
+            });
+          }
         }
+      } catch (err) {
+        message.error(`submit_story_answer failed: ${err}`);
+        setBlanks((prev) => {
+          const next = prev.map((b, i) =>
+            i === blankIdx
+              ? { ...b, savingAnswer: false, error: 'Answer not saved yet. Try again.' }
+              : b
+          );
+          persistBlankState(story.material_id, next);
+          return next;
+        });
       }
     },
-    [story, known, message]
+    [story, blanks, known, message, persistBlankState]
   );
 
   const storySegments = useMemo(() => {
@@ -377,6 +497,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
         activeStoryId={story.material_id}
         loadingStoryId={loadingStoryId}
         deletingStoryId={deletingStoryId}
+        hideHistory={blanks.some((b) => !b.answered)}
         onLoadHistory={onLoadHistory}
         onDeleteHistory={onDeleteHistory}
       >
@@ -394,27 +515,18 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
               const blank = story.blanks[blankIdx];
               if (!blank) return null;
               const state = blanks[blankIdx];
-              const isAnswered = state?.answered ?? false;
               return (
-                <Select
+                <ClozeAnswer
                   key={`b-${i}`}
-                  size="middle"
-                  style={{ minWidth: 140, margin: '0 4px' }}
-                  placeholder="choose..."
-                  disabled={isAnswered}
-                  value={state?.picked ?? undefined}
-                  onChange={(v) => void onAnswer(blankIdx, v)}
-                  options={blank.options.map((opt) => ({ value: opt, label: opt }))}
-                  status={isAnswered ? (state?.correct ? 'warning' : 'error') : undefined}
-                  suffixIcon={
-                    isAnswered ? (
-                      state?.correct ? (
-                        <CheckCircleOutlined style={{ color: token.colorSuccess }} />
-                      ) : (
-                        <CloseCircleOutlined style={{ color: token.colorError }} />
-                      )
-                    ) : undefined
-                  }
+                  blankIndex={blankIdx}
+                  blank={blank}
+                  state={state}
+                  colorSuccess={token.colorSuccess}
+                  colorError={token.colorError}
+                  onChange={onFreeTextChange}
+                  onRevealChoices={onRevealChoices}
+                  onAnswer={onAnswer}
+                  onRedo={onRedoBlank}
                 />
               );
             })}
@@ -491,6 +603,91 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
   );
 }
 
+function ClozeAnswer({
+  blankIndex,
+  blank,
+  state,
+  colorSuccess,
+  colorError,
+  onChange,
+  onRevealChoices,
+  onAnswer,
+  onRedo,
+}: {
+  blankIndex: number;
+  blank: StoryMaterialIpc['blanks'][number];
+  state: BlankState | undefined;
+  colorSuccess: string;
+  colorError: string;
+  onChange: (blankIdx: number, picked: string) => void;
+  onRevealChoices: (blankIdx: number) => void;
+  onAnswer: (blankIdx: number, pickedOverride?: string) => void;
+  onRedo: (blankIdx: number) => void;
+}) {
+  const correctText = blank.options[blank.correct_index] ?? '';
+  if (!state) return null;
+  if (state.answered) {
+    return (
+      <span style={{ display: 'inline-flex', gap: 4, alignItems: 'center', margin: '0 4px' }}>
+        <Tag color={state.correct ? 'success' : 'error'} style={{ marginInlineEnd: 0 }}>
+          {state.picked}{' '}
+          {state.correct ? (
+            <CheckCircleOutlined style={{ color: colorSuccess }} />
+          ) : (
+            <CloseCircleOutlined style={{ color: colorError }} />
+          )}
+        </Tag>
+        {!state.correct && <Text type="secondary">→ {correctText}</Text>}
+        <Button size="small" type="link" onClick={() => onRedo(blankIndex)}>
+          Redo
+        </Button>
+      </span>
+    );
+  }
+
+  return (
+    <span style={{ display: 'inline-flex', gap: 4, alignItems: 'center', margin: '0 4px' }}>
+      {state.choicesVisible ? (
+        <select
+          data-testid="cloze-select"
+          aria-label={`Blank ${blankIndex + 1} choices`}
+          value={state.picked}
+          disabled={state.savingAnswer}
+          onChange={(e) => onChange(blankIndex, e.currentTarget.value)}
+          style={{ minWidth: 140 }}
+        >
+          <option value="">choose...</option>
+          {blank.options.map((opt) => (
+            <option key={opt} value={opt}>
+              {opt}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <Input
+          aria-label={`Blank ${blankIndex + 1} answer`}
+          value={state.picked}
+          disabled={state.savingAnswer}
+          onChange={(e) => onChange(blankIndex, e.currentTarget.value)}
+          onPressEnter={() => void onAnswer(blankIndex)}
+          placeholder="type answer"
+          size="small"
+          style={{ width: 140 }}
+        />
+      )}
+      <Button size="small" loading={state.savingAnswer} onClick={() => void onAnswer(blankIndex)}>
+        Check
+      </Button>
+      {!state.choicesVisible && (
+        <Button size="small" type="link" onClick={() => onRevealChoices(blankIndex)}>
+          Show choices
+        </Button>
+      )}
+      {state.error && <Text type="danger">{state.error}</Text>}
+    </span>
+  );
+}
+
 function GenerateCard({
   seed,
   selectedWordIds,
@@ -509,7 +706,7 @@ function GenerateCard({
       <Card>
         <Empty
           image={Empty.PRESENTED_IMAGE_SIMPLE}
-          description="No recent low-level words to weave into a story yet. Read or import more text to populate this list."
+          description="No practice words to weave into a story yet. Read or import more text to populate this list."
         />
       </Card>
     );
@@ -552,7 +749,7 @@ function GenerateCard({
                 userSelect: 'none',
               }}
             >
-              {w.lemma} <Text type="secondary">- lvl {w.level}</Text>
+              {w.lemma} <Text type="secondary">- {practiceCountLabel(w.usageCount)}</Text>
             </Tag>
           );
         })}
@@ -578,6 +775,7 @@ function StoryLayout({
   activeStoryId,
   loadingStoryId,
   deletingStoryId,
+  hideHistory = false,
   onLoadHistory,
   onDeleteHistory,
 }: {
@@ -586,6 +784,7 @@ function StoryLayout({
   activeStoryId: number | null;
   loadingStoryId: number | null;
   deletingStoryId: number | null;
+  hideHistory?: boolean;
   onLoadHistory: (materialId: number) => void;
   onDeleteHistory: (materialId: number) => void;
 }) {
@@ -602,14 +801,16 @@ function StoryLayout({
       }}
     >
       <div>{children}</div>
-      <StoryHistoryPanel
-        history={history}
-        activeStoryId={activeStoryId}
-        loadingStoryId={loadingStoryId}
-        deletingStoryId={deletingStoryId}
-        onLoadHistory={onLoadHistory}
-        onDeleteHistory={onDeleteHistory}
-      />
+      {!hideHistory && (
+        <StoryHistoryPanel
+          history={history}
+          activeStoryId={activeStoryId}
+          loadingStoryId={loadingStoryId}
+          deletingStoryId={deletingStoryId}
+          onLoadHistory={onLoadHistory}
+          onDeleteHistory={onDeleteHistory}
+        />
+      )}
     </div>
   );
 }
@@ -793,12 +994,108 @@ function splitOnPlaceholders(
 }
 
 function makeBlankState(story: StoryMaterialIpc): BlankState[] {
-  return story.blanks.map((b) => ({
+  const restored = readStoryReviewState(story.material_id);
+  return story.blanks.map((b, i) => {
+    const prev = restored.find((row) => row.index === b.index) ?? restored[i];
+    return {
+      index: b.index,
+      attemptId: prev?.attemptId ?? makeClientId('story-attempt'),
+      operationId: prev?.operationId ?? makeClientId('story-op'),
+      picked: typeof prev?.picked === 'string' ? prev.picked : '',
+      answered: prev?.answered ?? false,
+      correct: prev?.correct ?? false,
+      assisted: prev?.assisted ?? false,
+      choicesVisible: prev?.choicesVisible ?? false,
+      explanation: prev?.explanation ?? null,
+      loadingExplanation: false,
+      savingAnswer: false,
+      error: null,
+    };
+  });
+}
+
+function storyGenerationStorageKey(wordIds: number[]): string {
+  const normalized = [...new Set(wordIds)].sort((a, b) => a - b).join(',');
+  return recoveryStorageKey(`${STORY_GENERATION_STORAGE_PREFIX}${normalized}`);
+}
+
+function getOrCreateStoryGenerationOperation(wordIds: number[]): string {
+  if (typeof window === 'undefined') return makeClientId('story-generation');
+  const key = storyGenerationStorageKey(wordIds);
+  const existing = window.localStorage.getItem(key);
+  if (existing) return existing;
+  const next = makeClientId('story-generation');
+  window.localStorage.setItem(key, next);
+  return next;
+}
+
+function clearStoryGenerationOperation(wordIds: number[]): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.removeItem(storyGenerationStorageKey(wordIds));
+}
+
+function storyReviewStorageKey(materialId: number): string {
+  return recoveryStorageKey(`${STORY_REVIEW_STORAGE_PREFIX}${materialId}`);
+}
+
+function readStoryReviewState(materialId: number): BlankState[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(storyReviewStorageKey(materialId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Partial<BlankState>[];
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((row) => typeof row.index === 'number')
+      .map((row) => ({
+        index: row.index!,
+        attemptId:
+          typeof row.attemptId === 'string' ? row.attemptId : makeClientId('story-attempt'),
+        operationId:
+          typeof row.operationId === 'string' ? row.operationId : makeClientId('story-op'),
+        picked: typeof row.picked === 'string' ? row.picked : '',
+        answered: row.answered === true,
+        correct: row.correct === true,
+        assisted: row.assisted === true,
+        choicesVisible: row.choicesVisible === true,
+        explanation: typeof row.explanation === 'string' ? row.explanation : null,
+        loadingExplanation: false,
+        savingAnswer: false,
+        error: null,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function writeStoryReviewState(materialId: number, blanks: BlankState[]): void {
+  if (typeof window === 'undefined') return;
+  const stable = blanks.map((b) => ({
     index: b.index,
-    picked: null,
-    answered: false,
-    correct: false,
-    explanation: null,
-    loadingExplanation: false,
+    attemptId: b.attemptId,
+    operationId: b.operationId,
+    picked: b.picked,
+    answered: b.answered,
+    correct: b.correct,
+    assisted: b.assisted,
+    choicesVisible: b.choicesVisible,
+    explanation: b.explanation,
   }));
+  window.localStorage.setItem(storyReviewStorageKey(materialId), JSON.stringify(stable));
+}
+
+function removeStoryReviewState(materialId: number): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.removeItem(storyReviewStorageKey(materialId));
+}
+
+function makeClientId(prefix: string): string {
+  const random =
+    globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return `${prefix}-${random}`;
+}
+
+function practiceCountLabel(count: number): string {
+  const safe = Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0;
+  return `${safe} practice ${safe === 1 ? 'event' : 'events'}`;
 }

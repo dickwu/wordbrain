@@ -6,6 +6,7 @@ describe('known-name filtering', () => {
   beforeEach(() => {
     useWordStore.setState({
       known: new Set<string>(),
+      learning: new Set<string>(),
       knownNames: new Set<string>(['mia', 'will']),
       hydrated: true,
       version: 0,

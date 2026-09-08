@@ -1,12 +1,27 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { App as AntApp, Drawer, Empty, List, Spin, Tag, Typography } from 'antd';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  App as AntApp,
+  Drawer,
+  Empty,
+  Form,
+  Input,
+  List,
+  Modal,
+  Radio,
+  Spin,
+  Tag,
+  Typography,
+} from 'antd';
 import {
   addToSrs,
   isTauri,
+  updateLearningCardPrompt,
   wordProfile,
   type MaterialForWord,
+  type SrsSnapshotIpc,
+  type UpdateLearningCardPromptInput,
   type WordProfileIpc,
 } from '@/app/lib/ipc';
 import { setWordState as setWordStateIpc } from '@/app/lib/words/api';
@@ -64,6 +79,27 @@ const STATE_TAG: Record<string, { color: string; label: string }> = {
   unknown: { color: 'default', label: 'unknown' },
 };
 
+type PromptEditKind = UpdateLearningCardPromptInput['edit_kind'];
+
+interface PromptFormValues {
+  focus_sense: string;
+  gloss: string;
+  part_of_speech: string;
+  accepted_forms: string;
+  context: string;
+  provenance: string;
+}
+
+interface ParsedPromptSnapshot {
+  focus_sense: string;
+  gloss: string | null;
+  part_of_speech: string | null;
+  accepted_forms: string[];
+  context: string | null;
+  provenance: string | null;
+  snapshot?: unknown;
+}
+
 interface WordProfileDrawerProps {
   /** Lemma to profile; when null the drawer is closed. */
   lemma: string | null;
@@ -87,11 +123,15 @@ export function WordProfileDrawer({
   onOpenMaterial,
   onLookup,
 }: WordProfileDrawerProps) {
-  const { message } = AntApp.useApp();
+  const { message, modal } = AntApp.useApp();
   const [profile, setProfile] = useState<WordProfileIpc | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [mutating, setMutating] = useState(false);
+  const [editingCard, setEditingCard] = useState<SrsSnapshotIpc | null>(null);
+  const [editKind, setEditKind] = useState<PromptEditKind>('answer_correction');
+  const [savingPrompt, setSavingPrompt] = useState(false);
+  const [form] = Form.useForm<PromptFormValues>();
   const loadIdRef = useRef(0);
 
   const reload = useCallback(async (target: string) => {
@@ -110,6 +150,12 @@ export function WordProfileDrawer({
       if (id === loadIdRef.current) setLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    if (!editingCard) return;
+    setEditKind('answer_correction');
+    form.setFieldsValue(formValuesFromPrompt(parsePromptSnapshot(editingCard.prompt_json)));
+  }, [editingCard, form]);
 
   useEffect(() => {
     if (!lemma) {
@@ -175,8 +221,74 @@ export function WordProfileDrawer({
     [lemma, message, reload]
   );
 
+  const closePromptEditor = useCallback(() => {
+    if (savingPrompt) return;
+    setEditingCard(null);
+  }, [savingPrompt]);
+
+  const submitPromptEdit = useCallback(async () => {
+    if (!lemma || !editingCard) return;
+    const values = await form.validateFields();
+    const currentPrompt = parsePromptSnapshot(editingCard.prompt_json);
+    const prompt = promptFromForm(values, currentPrompt);
+    if (editKind === 'focus_sense_replacement') {
+      const confirmed = await modal.confirm({
+        title: 'Replace this learning focus?',
+        content:
+          'Changing the focus sense starts a new learning epoch for this direction. Existing attempts stay in history and the next real first practice counts against the daily new/reconfirmation budget.',
+        okText: 'Replace focus sense',
+        cancelText: 'Cancel',
+      });
+      if (!confirmed) return;
+    }
+    const input: UpdateLearningCardPromptInput = {
+      operation_id: operationId(),
+      input_fingerprint: JSON.stringify({
+        lemma,
+        card_kind: editingCard.card_kind,
+        expected_revision: editingCard.revision,
+        expected_schedule_epoch: editingCard.schedule_epoch,
+        edit_kind: editKind,
+        prompt,
+      }),
+      lemma,
+      card_kind: editingCard.card_kind,
+      expected_revision: editingCard.revision,
+      expected_schedule_epoch: editingCard.schedule_epoch,
+      edit_kind: editKind,
+      prompt,
+      now_ms: Date.now(),
+    };
+    setSavingPrompt(true);
+    try {
+      const outcome = await updateLearningCardPrompt(input);
+      message.success(
+        outcome.replayed ? 'Learning prompt update was already saved.' : 'Learning prompt updated.'
+      );
+      setEditingCard(null);
+      await reload(lemma);
+    } catch (e) {
+      const text = String(e);
+      if (text.toLowerCase().includes('stale')) {
+        message.warning('This card changed elsewhere; reloaded the latest prompt before saving.');
+        await reload(lemma);
+      } else {
+        message.error(`update_learning_card_prompt failed: ${e}`);
+      }
+    } finally {
+      setSavingPrompt(false);
+    }
+  }, [editKind, editingCard, form, lemma, message, modal, reload]);
+
   const groups = profile ? splitMaterials(profile.materials) : null;
   const stateTag = profile ? (STATE_TAG[profile.state] ?? STATE_TAG.unknown) : null;
+  const srsCards = profile?.srs_cards.length
+    ? profile.srs_cards
+    : profile?.srs
+      ? [profile.srs]
+      : [];
+  const reviews = profile?.recent_reviews ?? [];
+  const attempts = profile?.recent_attempts ?? [];
 
   return (
     <Drawer
@@ -228,7 +340,7 @@ export function WordProfileDrawer({
             <div className="wpd-lemma serif">{profile.lemma}</div>
             <div className="wpd-chips">
               {stateTag && <Tag color={stateTag.color}>{stateTag.label}</Tag>}
-              <span className="chip">lvl {profile.level}</span>
+              <span className="chip">practice uses {profile.usage_count}</span>
               {profile.freq_rank !== null && (
                 <span className="chip">freq #{profile.freq_rank.toLocaleString()}</span>
               )}
@@ -285,21 +397,40 @@ export function WordProfileDrawer({
             )}
           </div>
 
-          {/* Memory: live FSRS schedule + recent reviews. */}
-          <SectionTitle>Memory</SectionTitle>
-          {profile.srs ? (
+          {/* Memory: live FSRS cards + recent reviews. */}
+          <SectionTitle>Memory evidence</SectionTitle>
+          {srsCards.length > 0 ? (
             <>
-              <div className="wpd-chips">
-                <span className="chip">due {formatRelative(profile.srs.due)}</span>
-                <span className="chip">stability {profile.srs.stability.toFixed(1)}d</span>
-                <span className="chip">reps {profile.srs.reps}</span>
-                {profile.srs.lapses > 0 && (
-                  <span className="chip">{profile.srs.lapses} lapses</span>
-                )}
+              <div className="wpd-card-list">
+                {srsCards.map((card) => (
+                  <div key={card.card_kind} className="wpd-evidence-card">
+                    <div className="wpd-evidence-title">
+                      <Text strong>{formatCardKind(card.card_kind)}</Text>
+                      <Tag>rev {card.revision}</Tag>
+                      <Tag>epoch {card.schedule_epoch}</Tag>
+                      {card.enabled === false && <Tag>paused</Tag>}
+                      {card.legacy_status && <Tag>{card.legacy_status}</Tag>}
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        onClick={() => setEditingCard(card)}
+                      >
+                        Edit prompt
+                      </button>
+                    </div>
+                    <PromptSummary card={card} />
+                    <div className="wpd-chips">
+                      <span className="chip">due {formatRelative(card.due)}</span>
+                      <span className="chip">stability {card.stability.toFixed(1)}d</span>
+                      <span className="chip">reps {card.reps}</span>
+                      {card.lapses > 0 && <span className="chip">{card.lapses} lapses</span>}
+                    </div>
+                  </div>
+                ))}
               </div>
-              {profile.recent_reviews.length > 0 && (
+              {reviews.length > 0 && (
                 <div className="wpd-timeline">
-                  {profile.recent_reviews.map((r, i) => {
+                  {reviews.map((r, i) => {
                     const meta = RATING_META[r.rating] ?? { label: `#${r.rating}`, color: '#999' };
                     return (
                       <div key={i} className="wpd-review-row">
@@ -308,6 +439,9 @@ export function WordProfileDrawer({
                           {meta.label}
                         </span>
                         <span className="small dim">{formatRelative(r.reviewed_at)}</span>
+                        <span className="small dim">
+                          {formatCardKind(r.card_kind ?? 'meaning_recall')}
+                        </span>
                         {r.new_stability !== null && (
                           <span className="mono small dim">
                             {(r.prev_stability ?? 0).toFixed(1)}d → {r.new_stability.toFixed(1)}d
@@ -321,8 +455,38 @@ export function WordProfileDrawer({
             </>
           ) : (
             <Text type="secondary" style={{ fontSize: 13 }}>
-              Not in the review queue{profile.state === 'known' ? ' — already known.' : ' yet.'}
+              No SRS card evidence yet{profile.state === 'known' ? ' — manually known.' : '.'}
             </Text>
+          )}
+
+          <SectionTitle>Practice evidence</SectionTitle>
+          {attempts.length === 0 ? (
+            <Text type="secondary" style={{ fontSize: 13 }}>
+              Evidence insufficient: no independent practice attempts recorded yet.
+            </Text>
+          ) : (
+            <div className="wpd-timeline">
+              {attempts.map((attempt, i) => (
+                <div key={`${attempt.occurred_at}-${i}`} className="wpd-review-row">
+                  <span
+                    className="wpd-dot"
+                    style={{ background: attempt.assisted ? '#b48f5a' : '#5a8a9a' }}
+                  />
+                  <span className="wpd-review-label">
+                    {attempt.rating === null ? attempt.outcome : `rating ${attempt.rating}`}
+                  </span>
+                  <span className="small dim">{formatRelative(attempt.occurred_at)}</span>
+                  <span className="small dim">
+                    {formatCardKind(attempt.card_kind ?? 'meaning_recall')}
+                  </span>
+                  <span className="small dim">
+                    {attempt.assisted || attempt.revealed_before_answer
+                      ? 'assisted'
+                      : 'independent'}
+                  </span>
+                </div>
+              ))}
+            </div>
           )}
 
           {/* Encounters: documents where the word was met. */}
@@ -396,6 +560,52 @@ export function WordProfileDrawer({
         </div>
       )}
 
+      <Modal
+        title={editingCard ? `Edit ${formatCardKind(editingCard.card_kind)} prompt` : 'Edit prompt'}
+        open={Boolean(editingCard)}
+        onCancel={closePromptEditor}
+        onOk={() => void submitPromptEdit()}
+        confirmLoading={savingPrompt}
+        okText={editKind === 'focus_sense_replacement' ? 'Review replacement' : 'Save correction'}
+      >
+        <Text type="secondary" style={{ fontSize: 12 }}>
+          Spelling, gloss, and accepted-answer corrections keep the current due date and epoch.
+          Focus replacement starts a new epoch after explicit confirmation.
+        </Text>
+        <Radio.Group
+          value={editKind}
+          onChange={(event) => setEditKind(event.target.value)}
+          style={{ margin: '12px 0' }}
+        >
+          <Radio.Button value="answer_correction">Correction</Radio.Button>
+          <Radio.Button value="focus_sense_replacement">Replace focus</Radio.Button>
+        </Radio.Group>
+        <Form form={form} layout="vertical">
+          <Form.Item
+            name="focus_sense"
+            label="Focus sense"
+            rules={[{ required: true, whitespace: true, message: 'Focus sense is required.' }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item name="gloss" label="Gloss / answer text">
+            <Input.TextArea autoSize={{ minRows: 2, maxRows: 4 }} />
+          </Form.Item>
+          <Form.Item name="accepted_forms" label="Accepted forms">
+            <Input placeholder="comma-separated accepted spellings/forms" />
+          </Form.Item>
+          <Form.Item name="part_of_speech" label="Part of speech">
+            <Input />
+          </Form.Item>
+          <Form.Item name="context" label="Context">
+            <Input.TextArea autoSize={{ minRows: 2, maxRows: 3 }} />
+          </Form.Item>
+          <Form.Item name="provenance" label="Provenance">
+            <Input />
+          </Form.Item>
+        </Form>
+      </Modal>
+
       <style>{`
         .wpd { display: flex; flex-direction: column; gap: 6px; }
         .wpd-lemma { font-size: 40px; line-height: 1.1; letter-spacing: -0.02em; }
@@ -406,16 +616,108 @@ export function WordProfileDrawer({
           text-transform: uppercase; color: var(--ink-3, #888);
         }
         .wpd-timeline { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+        .wpd-card-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+        .wpd-evidence-card { border: 1px solid var(--rule); border-radius: 10px; padding: 8px; }
+        .wpd-evidence-title { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
         .wpd-review-row { display: flex; align-items: center; gap: 8px; font-size: 13px; }
         .wpd-dot { width: 8px; height: 8px; border-radius: 999px; flex: none; }
-        .wpd-review-label { width: 44px; font-weight: 600; font-size: 12px; }
+        .wpd-review-label { min-width: 44px; font-weight: 600; font-size: 12px; }
+        .wpd-prompt-summary { margin-top: 6px; font-size: 12px; color: var(--ink-3, #777); }
       `}</style>
     </Drawer>
   );
 }
 
+function PromptSummary({ card }: { card: SrsSnapshotIpc }) {
+  const prompt = useMemo(() => parsePromptSnapshot(card.prompt_json), [card.prompt_json]);
+  return (
+    <div className="wpd-prompt-summary">
+      <div>Focus: {prompt.focus_sense || 'not set'}</div>
+      {prompt.gloss && <div>Gloss: {prompt.gloss}</div>}
+      {prompt.accepted_forms.length > 0 && <div>Accepted: {prompt.accepted_forms.join(', ')}</div>}
+    </div>
+  );
+}
+
+function parsePromptSnapshot(raw: string): ParsedPromptSnapshot {
+  try {
+    const value = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      focus_sense: stringValue(value.focus_sense),
+      gloss: nullableString(value.gloss),
+      part_of_speech: nullableString(value.part_of_speech),
+      accepted_forms: stringArray(value.accepted_forms),
+      context: nullableString(value.context),
+      provenance: nullableString(value.provenance),
+      snapshot: value.snapshot,
+    };
+  } catch {
+    return {
+      focus_sense: '',
+      gloss: null,
+      part_of_speech: null,
+      accepted_forms: [],
+      context: null,
+      provenance: null,
+    };
+  }
+}
+
+function formValuesFromPrompt(prompt: ParsedPromptSnapshot): PromptFormValues {
+  return {
+    focus_sense: prompt.focus_sense,
+    gloss: prompt.gloss ?? '',
+    part_of_speech: prompt.part_of_speech ?? '',
+    accepted_forms: prompt.accepted_forms.join(', '),
+    context: prompt.context ?? '',
+    provenance: prompt.provenance ?? '',
+  };
+}
+
+function promptFromForm(values: PromptFormValues, current: ParsedPromptSnapshot) {
+  return {
+    focus_sense: values.focus_sense.trim(),
+    gloss: emptyToNull(values.gloss),
+    part_of_speech: emptyToNull(values.part_of_speech),
+    accepted_forms: values.accepted_forms
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean),
+    context: emptyToNull(values.context),
+    provenance: emptyToNull(values.provenance),
+    snapshot: current.snapshot,
+  };
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function nullableString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+    : [];
+}
+
+function emptyToNull(value: string): string | null {
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function operationId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `prompt-edit-${Date.now()}`;
+}
+
 function SectionTitle({ children }: { children: React.ReactNode }) {
   return <div className="wpd-section">{children}</div>;
+}
+
+function formatCardKind(kind: string): string {
+  return kind === 'form_recall' ? 'form recall' : 'meaning recall';
 }
 
 function MaterialRow({

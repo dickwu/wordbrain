@@ -1,0 +1,597 @@
+import { act, render, screen, waitFor } from '@testing-library/react';
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import { useDailyLearning } from '../useDailyLearning';
+import type { LearningCaptureInput } from '@/app/components/dictionary/WordLookupModal';
+import { learningDay } from '@/app/lib/learning';
+import { CARD_STATE } from '@/app/lib/srs';
+import type { LearningPlanItem, LearningSessionPlan } from '@/app/lib/learning-ipc';
+import { recoveryStorageKey, setRecoveryDatabaseIdentity } from '@/app/lib/recovery-storage';
+
+vi.mock('@/app/lib/learning-ipc', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/app/lib/learning-ipc')>();
+  return {
+    ...actual,
+    addLearningCard: vi.fn(),
+    startLearningSession: vi.fn(),
+    resumeLearningSession: vi.fn(),
+    pauseLearningSession: vi.fn(),
+    submitLearningReview: vi.fn(),
+    recordPracticeAttempt: vi.fn(),
+    recordSessionItemEvent: vi.fn(),
+    captureLearningTarget: vi.fn(),
+  };
+});
+
+vi.mock('@/app/lib/ipc', () => ({
+  getSetting: vi.fn(async () => null),
+  setSetting: vi.fn(async () => {}),
+  isTauri: () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window,
+}));
+
+import {
+  addLearningCard,
+  captureLearningTarget,
+  recordPracticeAttempt,
+  resumeLearningSession,
+  recordSessionItemEvent,
+  startLearningSession,
+  submitLearningReview,
+} from '@/app/lib/learning-ipc';
+import { getSetting } from '@/app/lib/ipc';
+
+const now = 1_800_000_000_000;
+
+function Harness() {
+  const daily = useDailyLearning();
+  const capture: LearningCaptureInput = {
+    lemma: 'ephemeral',
+    surface: 'ephemeral',
+    focus_sense: 'short-lived',
+    accepted_answers: ['brief'],
+    dictionary_slug: null,
+    dictionary_name: 'Local',
+    entry_headword: 'ephemeral',
+    prompt_snapshot: { query: 'ephemeral', html: '<p>brief</p>', text: 'brief' },
+  };
+  return (
+    <div>
+      <div data-testid="status">{daily.dailySession?.status ?? 'none'}</div>
+      <div data-testid="due-remaining">{daily.dailyPlan?.due_remaining ?? -1}</div>
+      <div data-testid="revealed">
+        {daily.dailySession?.items[0]?.revealed_before_answer ? 'revealed' : 'hidden'}
+      </div>
+      <button type="button" onClick={() => void daily.start(10)}>
+        start
+      </button>
+      <button type="button" onClick={() => void daily.resume()}>
+        resume
+      </button>
+      <button type="button" onClick={() => void daily.captureTarget(capture)}>
+        capture
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          void daily.submitAttempt({
+            session_id: 'sess-1',
+            item_id: 'item-1',
+            attempt_id: 'attempt-1',
+            operation_id: 'attempt:sess-1:item-1:attempt-1:again:again:4',
+            word_id: 1,
+            expected_revision: 4,
+            outcome: 'again',
+            rating: 'again',
+            answer_text: 'forgot',
+            assisted: false,
+            revealed_before_answer: false,
+          })
+        }
+      >
+        submit review
+      </button>
+      <button type="button" onClick={() => void daily.revealItem('sess-1', 'item-1', 'attempt-1')}>
+        reveal
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          const item = daily.dailySession?.items[0];
+          if (item) void daily.enableFormRecallForItem(item);
+        }}
+      >
+        add form recall
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          void daily.skipAttempt({
+            session_id: 'sess-1',
+            item_id: 'item-1',
+            attempt_id: 'attempt-1',
+            operation_id: 'attempt:sess-1:item-1:attempt-1:skipped:none:4',
+            word_id: 1,
+            expected_revision: 4,
+            outcome: 'skipped',
+            rating: null,
+            answer_text: '',
+            assisted: false,
+            revealed_before_answer: false,
+          })
+        }
+      >
+        skip
+      </button>
+      <button
+        type="button"
+        onClick={() =>
+          void daily.skipAttempt({
+            session_id: 'sess-1',
+            item_id: 'item-1',
+            attempt_id: 'attempt-1',
+            operation_id: 'attempt:sess-1:item-1:attempt-1:unanswered:none:4',
+            word_id: 1,
+            expected_revision: 4,
+            outcome: 'unanswered',
+            rating: null,
+            answer_text: '',
+            assisted: false,
+            revealed_before_answer: false,
+          })
+        }
+      >
+        no answer
+      </button>
+    </div>
+  );
+}
+
+type TestSession = LearningSessionPlan & {
+  budget_minutes: 10;
+  completed_budget_count: number;
+  overdue_count: number;
+  unfinished_count: number;
+  again_ready_count: number;
+  weak_old_count: number;
+  new_available_count: number;
+  form_recall_enabled: boolean;
+};
+
+function session(overrides: Partial<TestSession> = {}): TestSession {
+  return { ...baseSession(), ...overrides };
+}
+
+function baseSession(): TestSession {
+  return {
+    session_id: 'sess-1',
+    policy_version: 'wordbrain-memory-v1',
+    timezone: 'UTC',
+    learning_day: '2026-09-04',
+    status: 'active' as const,
+    created_at: now,
+    updated_at: now,
+    budget_minutes: 10 as const,
+    session_minutes: 10,
+    daily_new_limit: 5,
+    budget_task_count: 5,
+    completed_budget_count: 1,
+    due_total: 99,
+    due_remaining: 42,
+    overdue_count: 7,
+    unfinished_count: 3,
+    again_ready_count: 2,
+    weak_old_count: 1,
+    new_available_count: 0,
+    form_recall_enabled: false,
+    items: [
+      {
+        item_id: 'item-1',
+        word_id: 1,
+        lemma: 'ephemeral',
+        card_kind: 'meaning_recall' as const,
+        activity: 'meaning_recall' as const,
+        reason: 'due_review' as const,
+        expected_revision: 4,
+        due: now - 1,
+        estimated_ms: 30_000,
+        status: 'pending' as const,
+        prompt: {
+          prompt_version: 1,
+          card_revision: 4,
+          focus_sense: 'short-lived',
+          gloss: 'brief',
+          part_of_speech: null,
+          accepted_forms: ['brief'],
+          context: null,
+          provenance: 'test',
+        },
+        card: {
+          word_id: 1,
+          lemma: 'ephemeral',
+          card_kind: 'meaning_recall' as const,
+          state: CARD_STATE.review,
+          stability: 1,
+          difficulty: 5,
+          elapsed_days: 0,
+          scheduled_days: 1,
+          learning_steps: 0,
+          reps: 1,
+          lapses: 0,
+          last_review: now - 86_400_000,
+          due: now - 1,
+          revision: 4,
+          scheduler_version: 'ts-fsrs',
+          params_json: '{}',
+        },
+      } satisfies LearningPlanItem,
+    ],
+  };
+}
+
+describe('useDailyLearning', () => {
+  beforeEach(() => {
+    setRecoveryDatabaseIdentity('test-db');
+    (window as unknown as { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__ = {};
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    vi.mocked(resumeLearningSession).mockResolvedValue(session());
+    vi.mocked(startLearningSession).mockResolvedValue(session());
+    vi.mocked(getSetting).mockResolvedValue(null);
+    vi.mocked(addLearningCard).mockResolvedValue({
+      word_id: 1,
+      card_kind: 'form_recall',
+      revision: 0,
+      schedule_epoch: 0,
+      already_scheduled: false,
+      operation_status: 'completed',
+    });
+    vi.mocked(captureLearningTarget).mockResolvedValue({
+      word_id: 1,
+      card_kind: 'meaning_recall',
+      revision: 0,
+      schedule_epoch: 0,
+      already_scheduled: false,
+      operation_status: 'completed',
+    });
+    vi.mocked(submitLearningReview).mockResolvedValue({
+      status: 'applied',
+      session: null,
+      item: null,
+      current_card: null,
+      new_revision: 5,
+      operation_status: 'completed',
+    });
+    vi.mocked(recordPracticeAttempt).mockResolvedValue({
+      status: 'recorded',
+      attempt_id: 'attempt-1',
+      operation_status: 'completed',
+    });
+    vi.mocked(recordSessionItemEvent).mockResolvedValue({
+      status: 'recorded',
+      session: null,
+      operation_status: 'completed',
+    });
+  });
+
+  afterEach(() => {
+    setRecoveryDatabaseIdentity('preview');
+    delete (window as unknown as { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__;
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  it('resumes, starts, captures, submits FSRS reviews, and records skips through learning IPC', async () => {
+    render(<Harness />);
+
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('active'));
+    expect(screen.getByTestId('due-remaining').textContent).toBe('42');
+
+    await act(async () => screen.getByRole('button', { name: 'start' }).click());
+    expect(startLearningSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        now_ms: now,
+        session_minutes: 10,
+        daily_new_limit: 5,
+        form_recall_enabled: false,
+      })
+    );
+
+    await act(async () => screen.getByRole('button', { name: 'capture' }).click());
+    expect(captureLearningTarget).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lemma: 'ephemeral',
+        focus_sense: 'short-lived',
+        accepted_forms: ['brief'],
+        now_ms: now,
+      })
+    );
+
+    await act(async () => screen.getByRole('button', { name: 'submit review' }).click());
+    expect(submitLearningReview).toHaveBeenCalledWith(
+      expect.objectContaining({
+        session_id: 'sess-1',
+        item_id: 'item-1',
+        word_id: 1,
+        card_kind: 'meaning_recall',
+        rating: 'again',
+        expected_revision: 4,
+        reviewed_at: now,
+        timezone: 'UTC',
+        learning_day: learningDay(now, 'UTC'),
+        update: expect.objectContaining({ due: expect.any(Number) }),
+      })
+    );
+
+    await act(async () => screen.getByRole('button', { name: 'skip' }).click());
+    expect(recordPracticeAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({
+        session_id: 'sess-1',
+        item_id: 'item-1',
+        outcome: 'skipped',
+        card_kind: 'meaning_recall',
+      })
+    );
+
+    vi.mocked(recordPracticeAttempt).mockClear();
+    await act(async () => screen.getByRole('button', { name: 'no answer' }).click());
+    expect(recordPracticeAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({
+        session_id: 'sess-1',
+        item_id: 'item-1',
+        outcome: 'unanswered',
+        rating: null,
+      })
+    );
+
+    expect(resumeLearningSession).toHaveBeenCalledWith(
+      expect.objectContaining({ session_id: 'sess-1' })
+    );
+  });
+
+  it('uses the persisted learning timezone before first session start', async () => {
+    vi.mocked(resumeLearningSession).mockResolvedValueOnce(null).mockResolvedValue(session());
+    vi.mocked(getSetting).mockResolvedValue(JSON.stringify('Pacific/Honolulu'));
+
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('none'));
+
+    await act(async () => screen.getByRole('button', { name: 'start' }).click());
+
+    expect(startLearningSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        timezone: 'Pacific/Honolulu',
+        learning_day: learningDay(now, 'Pacific/Honolulu'),
+      })
+    );
+  });
+
+  it('keeps the existing session timezone for later starts', async () => {
+    vi.mocked(resumeLearningSession).mockResolvedValue(session({ timezone: 'America/New_York' }));
+    vi.mocked(getSetting).mockResolvedValue(JSON.stringify('Pacific/Honolulu'));
+
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('active'));
+
+    await act(async () => screen.getByRole('button', { name: 'start' }).click());
+
+    expect(startLearningSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        timezone: 'America/New_York',
+        learning_day: learningDay(now, 'America/New_York'),
+      })
+    );
+  });
+
+  it('resumes a paused session through the durable session event and preserves the item plan', async () => {
+    const paused = session({ status: 'paused' });
+    const resumed = session({ status: 'active' });
+    vi.mocked(resumeLearningSession).mockResolvedValue(paused);
+    vi.mocked(recordSessionItemEvent).mockResolvedValueOnce({
+      status: 'recorded',
+      session: resumed,
+      operation_status: 'completed',
+    });
+
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('paused'));
+
+    await act(async () => screen.getByRole('button', { name: 'resume' }).click());
+
+    expect(recordSessionItemEvent).toHaveBeenCalledWith({
+      operation_id: `resume:sess-1:${now}`,
+      input_fingerprint: JSON.stringify({ session_id: 'sess-1', now_ms: now }),
+      session_id: 'sess-1',
+      item_id: '__session__',
+      event: 'resume',
+      occurred_at: now,
+    });
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('active'));
+    expect(screen.getByTestId('due-remaining').textContent).toBe('42');
+    expect(resumeLearningSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not create a form recall card when the current item has no cached cue', async () => {
+    vi.mocked(resumeLearningSession).mockResolvedValue(
+      session({
+        items: [
+          {
+            ...session().items[0]!,
+            prompt: {
+              ...session().items[0]!.prompt,
+              focus_sense: null,
+              gloss: '',
+              accepted_forms: [],
+            },
+          },
+        ],
+      })
+    );
+
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('active'));
+
+    await act(async () => screen.getByRole('button', { name: 'add form recall' }).click());
+
+    expect(addLearningCard).not.toHaveBeenCalled();
+  });
+
+  it('creates an explicit form recall card for the current word only', async () => {
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('active'));
+
+    await act(async () => screen.getByRole('button', { name: 'add form recall' }).click());
+
+    expect(addLearningCard).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation_id: 'add-form-recall:1:4',
+        lemma: 'ephemeral',
+        card_kind: 'form_recall',
+        prompt: expect.objectContaining({
+          gloss: 'brief',
+          accepted_forms: ['ephemeral'],
+        }),
+      })
+    );
+    expect(resumeLearningSession).toHaveBeenCalledWith(
+      expect.objectContaining({ session_id: 'sess-1', timezone: 'UTC' })
+    );
+  });
+
+  it('reuses the frozen review payload on retry after a response-loss failure across remount', async () => {
+    vi.mocked(submitLearningReview)
+      .mockRejectedValueOnce(new Error('lost response'))
+      .mockResolvedValueOnce({
+        status: 'replayed',
+        session: session(),
+        item: null,
+        current_card: null,
+        new_revision: 5,
+        operation_status: 'completed',
+      });
+
+    const firstRender = render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('active'));
+
+    await act(async () => screen.getByRole('button', { name: 'submit review' }).click());
+    expect(
+      window.localStorage.getItem(
+        recoveryStorageKey('learning:pending:attempt:sess-1:item-1:attempt-1:again:again:4')
+      )
+    ).not.toBeNull();
+    const firstPayload = vi.mocked(submitLearningReview).mock.calls[0][0];
+    firstRender.unmount();
+    (Date.now as unknown as { mockReturnValue(value: number): void }).mockReturnValue(
+      now + 123_000
+    );
+
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('active'));
+    await act(async () => screen.getByRole('button', { name: 'submit review' }).click());
+
+    expect(submitLearningReview).toHaveBeenCalledTimes(2);
+    expect(firstPayload.reviewed_at).toBe(now);
+    expect(vi.mocked(submitLearningReview).mock.calls[1][0]).toEqual(firstPayload);
+  });
+
+  it('reloads the server session after stale_revision instead of locally applying it', async () => {
+    vi.mocked(resumeLearningSession)
+      .mockResolvedValueOnce(session())
+      .mockResolvedValueOnce(session({ due_remaining: 7, completed_budget_count: 3 }));
+    vi.mocked(submitLearningReview).mockResolvedValueOnce({
+      status: 'stale_revision',
+      session: null,
+      item: null,
+      current_card: null,
+      new_revision: 6,
+      operation_status: 'completed',
+    });
+
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('active'));
+
+    await act(async () => screen.getByRole('button', { name: 'submit review' }).click());
+
+    expect(resumeLearningSession).toHaveBeenCalledWith(
+      expect.objectContaining({ session_id: 'sess-1' })
+    );
+    await waitFor(() => expect(screen.getByTestId('due-remaining').textContent).toBe('7'));
+  });
+
+  it('records context cloze as practice evidence even when the item carries a card snapshot', async () => {
+    vi.mocked(resumeLearningSession).mockResolvedValue(
+      session({
+        items: [
+          {
+            ...session().items[0]!,
+            item_id: 'ctx-1',
+            attempt_id: 'ctx-attempt-1',
+            card_kind: 'meaning_recall' as const,
+            activity: 'context_cloze' as const,
+            reason: 'old_weak' as const,
+          },
+        ],
+      })
+    );
+
+    function ContextHarness() {
+      const daily = useDailyLearning();
+      return (
+        <>
+          <div data-testid="ctx-status">{daily.dailySession?.status ?? 'none'}</div>
+          <button
+            type="button"
+            onClick={() =>
+              void daily.submitAttempt({
+                session_id: 'sess-1',
+                item_id: 'ctx-1',
+                attempt_id: 'ctx-attempt-1',
+                operation_id: 'attempt:sess-1:ctx-1:ctx-attempt-1:correct:none:null',
+                word_id: 1,
+                expected_revision: null,
+                outcome: 'correct',
+                rating: null,
+                answer_text: 'resilient',
+                duration_ms: 12_000,
+                assisted: false,
+                revealed_before_answer: false,
+              })
+            }
+          >
+            submit context
+          </button>
+        </>
+      );
+    }
+
+    render(<ContextHarness />);
+    await waitFor(() => expect(screen.getByTestId('ctx-status').textContent).toBe('active'));
+    await act(async () => screen.getByRole('button', { name: 'submit context' }).click());
+
+    expect(submitLearningReview).not.toHaveBeenCalled();
+    expect(recordPracticeAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({
+        item_id: 'ctx-1',
+        activity: 'context_cloze',
+        outcome: 'correct',
+        duration_ms: 12_000,
+      })
+    );
+  });
+
+  it('restores local reveal flags while waiting for backend item-state persistence', async () => {
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('active'));
+
+    await act(async () => screen.getByRole('button', { name: 'reveal' }).click());
+
+    expect(screen.getByTestId('revealed').textContent).toBe('revealed');
+    await waitFor(() =>
+      expect(recordSessionItemEvent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          session_id: 'sess-1',
+          item_id: 'item-1',
+          event: 'reveal',
+          operation_id: 'event:sess-1:item-1:attempt-1:reveal',
+        })
+      )
+    );
+  });
+});

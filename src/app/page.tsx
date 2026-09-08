@@ -1,7 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { App as AntApp, Button } from 'antd';
+import { App as AntApp } from 'antd';
+import { DatabaseGate } from '@/app/components/common/DatabaseGate';
 import { ReaderPane } from '@/app/components/reader/ReaderPane';
 import {
   MaterialImportModal,
@@ -15,10 +16,15 @@ import { LibraryView } from '@/app/components/library/LibraryView';
 import { WordProfileDrawer } from '@/app/components/words/WordProfileDrawer';
 import { DictionaryFloat } from '@/app/components/dictionary/DictionaryFloat';
 import { SearchHistoryView } from '@/app/components/dictionary/SearchHistoryView';
-import { WordLookupModal } from '@/app/components/dictionary/WordLookupModal';
+import {
+  LearningCaptureContext,
+  WordLookupModal,
+  type LearningCaptureInput,
+} from '@/app/components/dictionary/WordLookupModal';
 import { NetworkView } from '@/app/components/network/NetworkView';
 import { WordsView } from '@/app/components/words/WordsView';
 import { LearningView } from '@/app/components/learning/LearningView';
+import { useDailyLearning } from '@/app/components/learning/useDailyLearning';
 import { ReviewSession } from '@/app/components/srs/ReviewSession';
 import { StoryView } from '@/app/components/story/StoryView';
 import { WritingView } from '@/app/components/writing/WritingView';
@@ -42,12 +48,12 @@ import {
   loadMaterial,
   recordMaterialClose,
   saveMaterial,
-  undoAutoExposure,
   type EpubChapter,
   type MaterialForWord,
   type MaterialSummary,
 } from '@/app/lib/ipc';
 import { buildMaterialInput, deriveTitle } from '@/app/lib/material-builder';
+import { saveEpubWithChapters } from '@/app/lib/epub-import';
 
 const DEMO_TEXT = `Curiosity is the engine of every vocabulary you will ever own. Pick up a book, notice the words that snag your attention, and start turning strangers into acquaintances one sentence at a time. The network grows whether you are watching it or not.`;
 
@@ -65,6 +71,14 @@ const VIEW_LABELS: Record<ViewId, string> = {
 };
 
 export default function Home() {
+  return (
+    <DatabaseGate>
+      <ReadyHome />
+    </DatabaseGate>
+  );
+}
+
+function ReadyHome() {
   const { message } = AntApp.useApp();
   const [importOpen, setImportOpen] = useState(false);
   const [historyLookup, setHistoryLookup] = useState<{ word: string; nonce: number } | null>(null);
@@ -84,6 +98,7 @@ export default function Home() {
   const learningCount = useLearningStore((s) => s.learningCount);
   const [wizardOpen, setWizardOpen] = useState(false);
   const prevMaterialRef = useRef<number | null>(null);
+  const dailyLearning = useDailyLearning();
 
   // EPUB chapter-picker state. `activeBookId` is the `materials.id` of the
   // parent book row; `pickerChapters` is either the freshly-parsed in-memory
@@ -152,7 +167,7 @@ export default function Home() {
           return;
         }
         const lowest = rows[0];
-        setWritingHint(`next: ${lowest.lemma} (lvl ${lowest.level})`);
+        setWritingHint(`next: ${lowest.lemma}`);
         useUsageStore.getState().setMany(rows.map((r) => [r.id, r.usageCount] as const));
       } catch {
         if (!cancelled) setWritingHint(null);
@@ -163,52 +178,15 @@ export default function Home() {
     };
   }, []);
 
-  // Auto-exposure flush + graduation toast when reader switches material.
+  // Reading records exposure independently of the user's word classification.
   const closeMaterial = useCallback(
     async (materialId: number) => {
       if (!isTauri()) return;
       try {
-        const outcome = await recordMaterialClose(materialId);
-        const learned = outcome.graduated_to_learning;
-        const mastered = outcome.graduated_to_known;
-        if (learned.length === 0 && mastered.length === 0) return;
-
-        if (mastered.length) {
-          const store = useWordStore.getState();
-          for (const lemma of mastered) store.markKnown(lemma);
-        }
-
-        const total = learned.length + mastered.length;
-        message.success({
-          content: (
-            <span>
-              Auto-exposure graduated <strong>{total}</strong> word{total === 1 ? '' : 's'}
-              {mastered.length ? ` (${mastered.length} → known)` : ''}
-              {learned.length ? ` (${learned.length} → learning)` : ''}.{' '}
-              <Button
-                type="link"
-                size="small"
-                style={{ padding: 0 }}
-                onClick={async () => {
-                  try {
-                    await undoAutoExposure(mastered, learned);
-                    await hydrateFromDb();
-                    message.info('Undid auto-exposure graduation');
-                    setLibraryRefresh((n) => n + 1);
-                  } catch (err) {
-                    message.error(`Undo failed: ${err}`);
-                  }
-                }}
-              >
-                Undo
-              </Button>
-            </span>
-          ),
-          duration: 8,
-        });
+        await recordMaterialClose(materialId);
         setLibraryRefresh((n) => n + 1);
       } catch (err) {
-        console.warn('[wordbrain] record_material_close failed', err);
+        message.error(`Reading progress was not saved: ${err}`);
       }
     },
     [message]
@@ -286,57 +264,26 @@ export default function Home() {
         return;
       }
       try {
-        const aggregateRaw = chapters.map((c) => c.raw_text).join('\n\n');
-        const bookInput = buildMaterialInput({
-          title: suggestedTitle,
-          raw: aggregateRaw,
-          sourceKind: 'epub',
-          originPath,
-          tiptapJson: {
-            type: 'doc',
-            content: [
-              {
-                type: 'paragraph',
-                content: [
-                  {
-                    type: 'text',
-                    text: `${suggestedTitle} — ${chapters.length} chapters. Open a chapter from the picker.`,
-                  },
-                ],
-              },
-            ],
-          },
-        });
-        const bookOut = await saveMaterial(bookInput);
-
-        for (const ch of chapters) {
-          const tiptapJson = safeParseTiptap(ch.tiptap_json) ?? {
-            type: 'doc',
-            content: [{ type: 'paragraph', content: [{ type: 'text', text: ch.raw_text }] }],
-          };
-          const chInput = buildMaterialInput({
-            title: ch.title,
-            raw: ch.raw_text,
-            sourceKind: 'epub_chapter',
-            originPath,
-            tiptapJson,
-          });
-          chInput.parent_material_id = bookOut.material_id;
-          chInput.chapter_index = ch.index;
-          await saveMaterial(chInput);
-        }
-
-        const saved = await listChildMaterials(bookOut.material_id).catch(() => []);
-
-        setActiveBookId(bookOut.material_id);
+        const result = await saveEpubWithChapters({ chapters, suggestedTitle, originPath });
+        setActiveBookId(result.bookId);
         setPickerBookTitle(suggestedTitle);
-        setPickerChapters(chapters);
-        setPickerSaved(saved);
-        setPickerOpen(true);
+        setPickerChapters(result.pickerChapters);
+        setPickerSaved(result.savedChapters);
+        setPickerOpen(result.pickerChapters.length > 0 || result.savedChapters.length > 0);
         setLibraryRefresh((n) => n + 1);
-        message.success(
-          `Imported "${suggestedTitle}" · ${chapters.length} chapter${chapters.length === 1 ? '' : 's'}.`
-        );
+        if (result.failedChapters.length > 0) {
+          const failed = result.failedChapters
+            .slice(0, 3)
+            .map((chapter) => `chapter ${chapter.index + 1} (${chapter.title})`)
+            .join(', ');
+          message.warning(
+            `Imported "${suggestedTitle}" with ${result.pickerChapters.length}/${chapters.length} chapters saved; failed ${failed}.`
+          );
+        } else {
+          message.success(
+            `Imported "${suggestedTitle}" · ${chapters.length} chapter${chapters.length === 1 ? '' : 's'}.`
+          );
+        }
       } catch (err) {
         message.error(`EPUB import failed: ${err}`);
       }
@@ -468,20 +415,64 @@ export default function Home() {
     }
   }, [view]);
 
+  const startDailySession = useCallback(
+    async (budgetMinutes: 5 | 10 | 15) => {
+      await dailyLearning.start(budgetMinutes);
+      setView('review');
+    },
+    [dailyLearning]
+  );
+
+  const continueDailySession = useCallback(async () => {
+    const resumed = await dailyLearning.resume();
+    if (resumed) setView('review');
+  }, [dailyLearning]);
+
+  const captureLearningTarget = useCallback(
+    async (input: LearningCaptureInput) => {
+      const outcome = await dailyLearning.captureTarget(input);
+      void refreshDueCount();
+      void refreshLearningCount();
+      return outcome;
+    },
+    [dailyLearning]
+  );
+
+  const renderLearningView = () => (
+    <LearningView
+      onNavigate={setView}
+      onOpenMaterial={(id) => void openMaterialById(id)}
+      onDrillLemma={setWordDrawerLemma}
+      dailyPlan={dailyLearning.dailyPlan}
+      dailyPlanLoading={dailyLearning.loading}
+      dailyPlanError={dailyLearning.error}
+      onStartDailySession={startDailySession}
+      onContinueDailySession={continueDailySession}
+      onPauseDailySession={dailyLearning.pause}
+    />
+  );
+
   const renderView = () => {
     switch (view) {
       case 'reader':
         return <ReaderView readerSeed={readerSeed} onLemmaDrill={setWordDrawerLemma} />;
       case 'learning':
+        return renderLearningView();
+      case 'review':
+        if (dailyLearning.loading || !dailyLearning.dailySession) return renderLearningView();
         return (
-          <LearningView
-            onNavigate={setView}
-            onOpenMaterial={(id) => void openMaterialById(id)}
+          <ReviewSession
             onDrillLemma={setWordDrawerLemma}
+            dailySession={dailyLearning.dailySession}
+            dailyError={dailyLearning.error}
+            submittingDailyAttempt={dailyLearning.submitting}
+            onSubmitDailyAttempt={dailyLearning.submitAttempt}
+            onSkipDailyItem={dailyLearning.skipAttempt}
+            onPauseDailySession={dailyLearning.pause}
+            onRevealDailyItem={dailyLearning.revealItem}
+            onEnableFormRecall={dailyLearning.enableFormRecallForItem}
           />
         );
-      case 'review':
-        return <ReviewSession onDrillLemma={setWordDrawerLemma} />;
       case 'story':
         return (
           <StoryView
@@ -516,74 +507,76 @@ export default function Home() {
   };
 
   return (
-    <div className="app-shell">
-      <div className="app-body">
-        <AppSidebar
-          view={view}
-          onChange={setView}
-          knownCount={knownCount}
-          learningCount={learningCount}
-          dueCount={dueCount}
-          storyUnread={storyUnread}
-          hydrated={hydrated}
-          writingHint={writingHint}
-        />
-        <div className="main">
-          <AppToolbar crumbs={['WordBrain', VIEW_LABELS[view]]} right={toolbarRight} />
-          <div className="view">{renderView()}</div>
-          <StatusBar />
+    <LearningCaptureContext.Provider value={captureLearningTarget}>
+      <div className="app-shell">
+        <div className="app-body">
+          <AppSidebar
+            view={view}
+            onChange={setView}
+            knownCount={knownCount}
+            learningCount={learningCount}
+            dueCount={dueCount}
+            storyUnread={storyUnread}
+            hydrated={hydrated}
+            writingHint={writingHint}
+          />
+          <div className="main">
+            <AppToolbar crumbs={['WordBrain', VIEW_LABELS[view]]} right={toolbarRight} />
+            <div className="view">{renderView()}</div>
+            <StatusBar />
+          </div>
         </div>
-      </div>
 
-      <WordProfileDrawer
-        lemma={wordDrawerLemma}
-        onClose={() => setWordDrawerLemma(null)}
-        onOpenMaterial={onOpenMaterialFromDrawer}
-        onLookup={(word) => setHistoryLookup({ word, nonce: Date.now() })}
-      />
+        <WordProfileDrawer
+          lemma={wordDrawerLemma}
+          onClose={() => setWordDrawerLemma(null)}
+          onOpenMaterial={onOpenMaterialFromDrawer}
+          onLookup={(word) => setHistoryLookup({ word, nonce: Date.now() })}
+        />
 
-      {historyLookup && (
-        <WordLookupModal
-          key={`${historyLookup.word}-${historyLookup.nonce}`}
-          visible={true}
-          initialQuery={historyLookup.word}
-          autoSearch={true}
-          onClose={() => setHistoryLookup(null)}
+        {historyLookup && (
+          <WordLookupModal
+            key={`${historyLookup.word}-${historyLookup.nonce}`}
+            visible={true}
+            initialQuery={historyLookup.word}
+            autoSearch={true}
+            onClose={() => setHistoryLookup(null)}
+            onOpenSettings={() => setView('settings')}
+            onShowLinked={setWordDrawerLemma}
+          />
+        )}
+
+        <MaterialImportModal
+          open={importOpen}
+          onCancel={() => setImportOpen(false)}
+          onSubmit={onImportSubmit}
+          onFilePicked={onFilePicked}
+          onEpubPicked={onEpubPicked}
+        />
+
+        <EpubChapterPicker
+          open={pickerOpen}
+          bookTitle={pickerBookTitle}
+          chapters={pickerChapters}
+          savedChapters={pickerSaved}
+          onClose={() => setPickerOpen(false)}
+          onOpenChapter={onOpenPickerChapter}
+        />
+
+        <FirstLaunchWizard
+          open={wizardOpen}
+          onFinish={async () => {
+            setWizardOpen(false);
+            await hydrateFromDb();
+          }}
+        />
+
+        <DictionaryFloat
           onOpenSettings={() => setView('settings')}
           onShowLinked={setWordDrawerLemma}
         />
-      )}
-
-      <MaterialImportModal
-        open={importOpen}
-        onCancel={() => setImportOpen(false)}
-        onSubmit={onImportSubmit}
-        onFilePicked={onFilePicked}
-        onEpubPicked={onEpubPicked}
-      />
-
-      <EpubChapterPicker
-        open={pickerOpen}
-        bookTitle={pickerBookTitle}
-        chapters={pickerChapters}
-        savedChapters={pickerSaved}
-        onClose={() => setPickerOpen(false)}
-        onOpenChapter={onOpenPickerChapter}
-      />
-
-      <FirstLaunchWizard
-        open={wizardOpen}
-        onFinish={async () => {
-          setWizardOpen(false);
-          await hydrateFromDb();
-        }}
-      />
-
-      <DictionaryFloat
-        onOpenSettings={() => setView('settings')}
-        onShowLinked={setWordDrawerLemma}
-      />
-    </div>
+      </div>
+    </LearningCaptureContext.Provider>
   );
 }
 
@@ -608,20 +601,12 @@ function ReaderView({
             Reader<em>.</em>
           </h1>
           <p className="page-sub">
-            Plum-tinted words are unknown. Click one to look it up; the marginalia stack remembers
-            the trail.
+            Unknown and learning words have distinct highlights. Click a word to look it up or
+            choose how you want to practice it.
           </p>
         </div>
       </div>
       <ReaderPane initialContent={readerSeed} onDrillLemma={onLemmaDrill} />
     </div>
   );
-}
-
-function safeParseTiptap(raw: string): unknown | null {
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
 }

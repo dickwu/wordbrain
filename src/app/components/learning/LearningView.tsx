@@ -1,17 +1,9 @@
 'use client';
 
-// Learning hub — the whole-loop cockpit and default landing view.
-//
-// One screen covers the full remember-words process:
-//   meet (reader/import) → capture (lookup + SRS) → review (FSRS) →
-//   apply (story/writing practice) → mastery (known funnel).
-// Every number is a door: due cards start a review, the funnel opens the
-// Words table, practice words open their full profile drawer, and the
-// recommended next read drops straight into the Reader.
-
 import { useCallback, useEffect, useState } from 'react';
-import { Spin, Tooltip } from 'antd';
+import { App as AntApp, Segmented, Spin, Switch, Tooltip } from 'antd';
 import type { ViewId } from '@/app/components/shell/AppSidebar';
+import { useSettingsStore, type DailyLearningBudgetMinutes } from '@/app/stores/settingsStore';
 import {
   isTauri,
   learningStats,
@@ -25,6 +17,27 @@ import {
 const ACTIVITY_DAYS = 14;
 const PRACTICE_WINDOW_DAYS = 14;
 const PRACTICE_LIMIT = 12;
+
+export type DailyBudgetMinutes = DailyLearningBudgetMinutes;
+
+export interface DailyPlanSummary {
+  session_id: string | null;
+  status: 'new' | 'active' | 'paused' | 'completed' | 'empty';
+  timezone: string;
+  budget_minutes: DailyBudgetMinutes;
+  estimated_minutes: number;
+  budget_task_count: number;
+  completed_budget_count: number;
+  due_total: number;
+  due_remaining: number;
+  overdue_count: number;
+  unfinished_count: number;
+  again_ready_count: number;
+  weak_old_count: number;
+  new_available_count: number;
+  form_recall_enabled: boolean;
+  last_item_label?: string | null;
+}
 
 export interface FunnelSegment {
   key: 'unknown' | 'learning' | 'known';
@@ -53,11 +66,29 @@ interface LearningViewProps {
   onOpenMaterial: (materialId: number) => void;
   /** Open the full word-profile drawer for a lemma. */
   onDrillLemma: (lemma: string) => void;
+  dailyPlan?: DailyPlanSummary | null;
+  dailyPlanLoading?: boolean;
+  dailyPlanError?: string | null;
+  onStartDailySession?: (budgetMinutes: DailyBudgetMinutes) => void | Promise<void>;
+  onContinueDailySession?: () => void | Promise<void>;
+  onPauseDailySession?: () => void | Promise<void>;
+  onToggleFormRecall?: (enabled: boolean) => void | Promise<void>;
 }
 
 type Phase = 'loading' | 'ready' | 'browser' | 'error';
 
-export function LearningView({ onNavigate, onOpenMaterial, onDrillLemma }: LearningViewProps) {
+export function LearningView({
+  onNavigate,
+  onOpenMaterial,
+  onDrillLemma,
+  dailyPlan,
+  dailyPlanLoading = false,
+  dailyPlanError = null,
+  onStartDailySession,
+  onContinueDailySession,
+  onPauseDailySession,
+  onToggleFormRecall,
+}: LearningViewProps) {
   const [phase, setPhase] = useState<Phase>('loading');
   const [stats, setStats] = useState<LearningStatsIpc | null>(null);
   const [nextReads, setNextReads] = useState<RecommendedMaterial[]>([]);
@@ -96,13 +127,13 @@ export function LearningView({ onNavigate, onOpenMaterial, onDrillLemma }: Learn
     <div className="page" style={{ maxWidth: 1080 }}>
       <div className="page-header">
         <div>
-          <div className="page-eyebrow">Whole loop · meet → review → use → own</div>
+          <div className="page-eyebrow">Daily practice</div>
           <h1 className="page-title">
             Learning<em>.</em>
           </h1>
           <p className="page-sub">
-            Everything in flight, one glance. Click any number to jump into that part of the loop;
-            click any word for its full trail.
+            Review due words, add focused learning cards, and practice enrolled words from one
+            place.
           </p>
         </div>
         {phase === 'ready' && (
@@ -138,7 +169,17 @@ export function LearningView({ onNavigate, onOpenMaterial, onDrillLemma }: Learn
 
       {phase === 'ready' && stats && (
         <>
-          {/* Today row — the four levers of the day. */}
+          <DailyPlanCard
+            plan={dailyPlan}
+            loading={dailyPlanLoading}
+            error={dailyPlanError}
+            fallbackDueNow={stats.due_now}
+            onStart={onStartDailySession}
+            onContinue={onContinueDailySession ?? (() => onNavigate('review'))}
+            onPause={onPauseDailySession}
+            onToggleFormRecall={onToggleFormRecall}
+          />
+
           <div className="lv-grid4">
             <StatCard
               label="Due now"
@@ -169,10 +210,9 @@ export function LearningView({ onNavigate, onOpenMaterial, onDrillLemma }: Learn
             </div>
           </div>
 
-          {/* Vocabulary funnel. */}
           <div className="card" style={{ padding: '18px 20px', marginTop: 14 }}>
             <div className="lv-row-between">
-              <div className="lv-section-title">Vocabulary funnel</div>
+              <div className="lv-section-title">Vocabulary status</div>
               <div className="small dim">
                 {(stats.unknown_count + stats.learning_count + stats.known_count).toLocaleString()}{' '}
                 words tracked
@@ -199,7 +239,6 @@ export function LearningView({ onNavigate, onOpenMaterial, onDrillLemma }: Learn
             </div>
           </div>
 
-          {/* Continue: next read + practice pool. */}
           <div className="lv-grid2" style={{ marginTop: 14 }}>
             <div className="card" style={{ padding: '18px 20px' }}>
               <div className="lv-section-title">Next read · i+1 sweet spot</div>
@@ -234,7 +273,7 @@ export function LearningView({ onNavigate, onOpenMaterial, onDrillLemma }: Learn
 
             <div className="card" style={{ padding: '18px 20px' }}>
               <div className="lv-row-between">
-                <div className="lv-section-title">Practice pool · lowest level first</div>
+                <div className="lv-section-title">Practice pool</div>
                 <div className="row gap-12">
                   <button
                     type="button"
@@ -254,19 +293,19 @@ export function LearningView({ onNavigate, onOpenMaterial, onDrillLemma }: Learn
               </div>
               {practice.length === 0 ? (
                 <div className="small dim" style={{ marginTop: 8 }}>
-                  No recent words to drill — new words appear here after you read or look them up.
+                  No enrolled words to practice yet. Add a word to learning from the dictionary
+                  lookup.
                 </div>
               ) : (
                 <div className="lv-chips" style={{ marginTop: 10 }}>
                   {practice.map((w) => (
-                    <Tooltip key={w.id} title={`level ${w.level} · click for full trail`}>
+                    <Tooltip key={w.id} title="Click for word details">
                       <button
                         type="button"
                         className="chip lv-chip-btn"
                         onClick={() => onDrillLemma(w.lemma)}
                       >
                         {w.lemma}
-                        <span className="lv-lvl">{w.level}</span>
                       </button>
                     </Tooltip>
                   ))}
@@ -302,9 +341,27 @@ export function LearningView({ onNavigate, onOpenMaterial, onDrillLemma }: Learn
       <style>{`
         .lv-grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
         .lv-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        .lv-daily-card { padding: 18px 20px; margin-bottom: 14px; }
+        .lv-daily-main {
+          display: grid; grid-template-columns: minmax(220px, 1fr) auto; gap: 16px;
+          align-items: start;
+        }
+        .lv-daily-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+        .lv-daily-meter {
+          height: 8px; border-radius: 999px; overflow: hidden; background: var(--paper-3);
+          margin-top: 12px;
+        }
+        .lv-daily-meter-fill { height: 100%; background: var(--accent); }
+        .lv-daily-facts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 12px; }
+        .lv-daily-settings {
+          display: flex; justify-content: space-between; align-items: center; gap: 12px;
+          flex-wrap: wrap; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--rule-soft);
+        }
         @media (max-width: 900px) {
           .lv-grid4 { grid-template-columns: repeat(2, 1fr); }
           .lv-grid2 { grid-template-columns: 1fr; }
+          .lv-daily-main { grid-template-columns: 1fr; }
+          .lv-daily-actions { justify-content: flex-start; }
         }
         .lv-stat { padding: 16px 18px; display: flex; flex-direction: column; gap: 4px; }
         .lv-stat-label { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); }
@@ -338,6 +395,130 @@ export function LearningView({ onNavigate, onOpenMaterial, onDrillLemma }: Learn
         .lv-read-row:hover .lv-read-title { color: var(--accent); }
         .lv-read-title { font-weight: 600; font-size: 14px; color: var(--ink); }
       `}</style>
+    </div>
+  );
+}
+
+function DailyPlanCard({
+  plan,
+  loading,
+  error,
+  fallbackDueNow,
+  onStart,
+  onContinue,
+  onPause,
+  onToggleFormRecall,
+}: {
+  plan?: DailyPlanSummary | null;
+  loading: boolean;
+  error: string | null;
+  fallbackDueNow: number;
+  onStart?: (budgetMinutes: DailyBudgetMinutes) => void | Promise<void>;
+  onContinue?: () => void | Promise<void>;
+  onPause?: () => void | Promise<void>;
+  onToggleFormRecall?: (enabled: boolean) => void | Promise<void>;
+}) {
+  const { message } = AntApp.useApp();
+  const budget = useSettingsStore((s) => s.dailyLearningBudgetMinutes);
+  const formRecallEnabled = useSettingsStore((s) => s.formRecallEnabled);
+  const setBudget = useSettingsStore((s) => s.setDailyLearningBudgetMinutes);
+  const setFormRecall = useSettingsStore((s) => s.setFormRecallEnabled);
+
+  const completed = plan?.completed_budget_count ?? 0;
+  const budgetCount = Math.max(1, plan?.budget_task_count ?? fallbackDueNow);
+  const completedPct = Math.min(100, (completed / budgetCount) * 100);
+  const hasActiveSession = plan?.status === 'active' || plan?.status === 'paused';
+  const primaryLabel =
+    plan?.status === 'paused'
+      ? 'Resume session'
+      : hasActiveSession
+        ? 'Continue session'
+        : fallbackDueNow > 0 || (plan?.new_available_count ?? 0) > 0
+          ? 'Start today'
+          : 'Start anyway';
+
+  return (
+    <div className="card lv-daily-card" aria-label="Daily learning plan">
+      <div className="lv-daily-main">
+        <div>
+          <div className="lv-section-title">Today</div>
+          <div className="serif" style={{ fontSize: 26, color: 'var(--ink)', marginTop: 4 }}>
+            {loading
+              ? 'Preparing your plan'
+              : plan?.last_item_label && hasActiveSession
+                ? `Continue: ${plan.last_item_label}`
+                : 'Daily learning session'}
+          </div>
+          <div className="small dim" style={{ marginTop: 4 }}>
+            {error
+              ? `Plan unavailable: ${error}`
+              : plan
+                ? `${plan.estimated_minutes} min estimated in ${plan.timezone}`
+                : `${fallbackDueNow} due now. Add a word to learning to build today’s queue.`}
+          </div>
+          <div className="lv-daily-meter" aria-label="Budget progress">
+            <div className="lv-daily-meter-fill" style={{ width: `${completedPct}%` }} />
+          </div>
+          <div className="lv-daily-facts">
+            <span className="chip">{completed} budget done</span>
+            <span className="chip">{plan?.due_remaining ?? fallbackDueNow} due left</span>
+            <span className="chip">{plan?.overdue_count ?? 0} overdue</span>
+            <span className="chip">{plan?.again_ready_count ?? 0} Again ready</span>
+            <span className="chip">{plan?.weak_old_count ?? 0} weak old</span>
+            {(plan?.unfinished_count ?? 0) > 0 && (
+              <span className="chip">{plan?.unfinished_count} unfinished</span>
+            )}
+          </div>
+        </div>
+        <div className="lv-daily-actions">
+          <button
+            type="button"
+            className="btn primary sm"
+            onClick={() => {
+              if (hasActiveSession) void onContinue?.();
+              else void onStart?.(budget);
+            }}
+          >
+            {primaryLabel}
+          </button>
+          {hasActiveSession && onPause && (
+            <button type="button" className="btn ghost sm" onClick={() => void onPause()}>
+              Pause
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="lv-daily-settings">
+        <div className="row gap-12">
+          <span className="small dim">Budget</span>
+          <Segmented
+            size="small"
+            value={budget}
+            options={[
+              { label: '5 min', value: 5 },
+              { label: '10 min', value: 10 },
+              { label: '15 min', value: 15 },
+            ]}
+            onChange={(value) => {
+              void setBudget(value as DailyBudgetMinutes).catch((err) =>
+                message.error(`Save daily budget failed: ${err}`)
+              );
+            }}
+          />
+        </div>
+        <div className="row gap-12">
+          <span className="small dim">Word form recall</span>
+          <Switch
+            size="small"
+            checked={formRecallEnabled}
+            onChange={(checked) => {
+              void setFormRecall(checked)
+                .then(() => onToggleFormRecall?.(checked))
+                .catch((err) => message.error(`Save form recall policy failed: ${err}`));
+            }}
+          />
+        </div>
+      </div>
     </div>
   );
 }

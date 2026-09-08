@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { App as AntApp, Alert, Button, Empty, Space } from 'antd';
 import { isTauri } from '@/app/lib/ipc';
-import type { ListWordsFilter } from '@/app/lib/words/types';
+import type { ListWordsFilter, WordState } from '@/app/lib/words/types';
 import {
   useBulkUnmarkMutation,
   useMarkKnownMutation,
@@ -24,7 +24,7 @@ interface WordsViewProps {
 
 export function WordsView({ onSwitchToReader, onDrillLemma }: WordsViewProps) {
   const { message, modal } = AntApp.useApp();
-  const [stateFilter, setStateFilter] = useState<StateFilter>('known');
+  const [stateFilter, setStateFilter] = useState<StateFilter>('all');
   const [sources, setSources] = useState<string[]>([]);
   const [searchPrefix, setSearchPrefix] = useState('');
   const [selection, setSelection] = useState<Set<string>>(new Set());
@@ -33,8 +33,8 @@ export function WordsView({ onSwitchToReader, onDrillLemma }: WordsViewProps) {
   const debouncedSearch = useDebouncedValue(searchPrefix, 300);
 
   const filter = useMemo<ListWordsFilter>(() => {
-    const states: Array<'known' | 'learning'> =
-      stateFilter === 'all' ? ['known', 'learning'] : [stateFilter];
+    const states: WordState[] =
+      stateFilter === 'all' ? ['unknown', 'learning', 'known'] : [stateFilter];
     const trimmed = debouncedSearch.trim().toLowerCase();
     return {
       states,
@@ -52,7 +52,7 @@ export function WordsView({ onSwitchToReader, onDrillLemma }: WordsViewProps) {
   const setNoteMut = useSetNoteMutation();
 
   const hasActiveFilters =
-    stateFilter !== 'known' || sources.length > 0 || debouncedSearch.trim().length > 0;
+    stateFilter !== 'all' || sources.length > 0 || debouncedSearch.trim().length > 0;
 
   // Keyboard shortcuts scoped to the Words view.
   useEffect(() => {
@@ -130,7 +130,7 @@ export function WordsView({ onSwitchToReader, onDrillLemma }: WordsViewProps) {
     }
   };
 
-  const onStateChange = async (lemma: string, state: 'known' | 'learning') => {
+  const onStateChange = async (lemma: string, state: WordState) => {
     try {
       await setStateMut.mutateAsync({ lemma, state });
     } catch (err) {
@@ -155,9 +155,9 @@ export function WordsView({ onSwitchToReader, onDrillLemma }: WordsViewProps) {
             Words<em>.</em>
           </h1>
           <p className="page-sub">
-            Browse, search, and edit your known vocabulary. The sidebar count reflects
-            &ldquo;known&rdquo; rows only; &ldquo;learning&rdquo; rows still highlight in the
-            reader.
+            Browse, search, and edit unknown, learning, and known vocabulary. Reader highlights
+            learning words separately from fresh unknown words; the sidebar known count still
+            reflects only confirmed known rows.
           </p>
         </div>
       </div>
@@ -209,7 +209,7 @@ export function WordsView({ onSwitchToReader, onDrillLemma }: WordsViewProps) {
             image={Empty.PRESENTED_IMAGE_SIMPLE}
             description={
               <Space orientation="vertical" size={8}>
-                <span>No known words yet — mark words as known while reading</span>
+                <span>No tracked words yet — import or read text to build the vocabulary list</span>
                 {onSwitchToReader && (
                   <Button type="primary" onClick={onSwitchToReader}>
                     Open Reader

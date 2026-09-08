@@ -52,12 +52,14 @@ export function WritingFeedbackPanel({
         </Paragraph>
       )}
 
-      <Space style={{ marginTop: 12 }}>
-        <Button type="primary" onClick={onAcceptRewrite}>
-          Accept rewrite
-        </Button>
-        <Button onClick={onKeepMine}>Keep mine</Button>
-      </Space>
+      {feedback.status === 'completed' && (
+        <Space style={{ marginTop: 12 }}>
+          <Button type="primary" onClick={onAcceptRewrite}>
+            Accept rewrite
+          </Button>
+          <Button onClick={onKeepMine}>Keep mine</Button>
+        </Space>
+      )}
     </div>
   );
 }

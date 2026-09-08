@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { App, Alert, Button, Card, Divider, Select, Space, Switch, Tag, Typography } from 'antd';
+import { App, Alert, Button, Card, Divider, Select, Space, Tag, Typography } from 'antd';
 import {
   ThunderboltOutlined,
   CheckCircleTwoTone,
@@ -30,13 +30,13 @@ const AI_KEY_PROVIDERS: ProviderKeyDef[] = [
   {
     id: 'openai',
     label: 'OpenAI',
-    hint: 'API key (sk-...) for the optional HTTP fallback.',
+    hint: 'API key (sk-...) for model discovery and provider credentials.',
     placeholder: 'sk-...',
   },
   {
     id: 'anthropic',
     label: 'Anthropic',
-    hint: 'API key (sk-ant-...) for the optional HTTP fallback.',
+    hint: 'API key (sk-ant-...) for provider credentials.',
     placeholder: 'sk-ant-...',
   },
   {
@@ -60,8 +60,6 @@ export function AiPanel() {
   const [modelsBusy, setModelsBusy] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
 
-  const httpFallback = useSettingsStore((s) => s.httpFallbackEnabled);
-  const setHttpFallback = useSettingsStore((s) => s.setHttpFallback);
   const aiProvider = useSettingsStore((s) => s.aiProvider);
   const aiModel = useSettingsStore((s) => s.aiModels[s.aiProvider]);
   const setAiProvider = useSettingsStore((s) => s.setAiProvider);
@@ -217,8 +215,8 @@ export function AiPanel() {
       }
     >
       <Paragraph type="secondary" style={{ fontSize: 12 }}>
-        Story Review and Writing Train use local CLI providers first. API keys power the optional
-        HTTP fallback.
+        Story Review and Writing Train use local CLI providers. API keys here are stored for
+        provider credentials and Codex model discovery.
       </Paragraph>
 
       {!isTauri() && (
@@ -318,7 +316,7 @@ export function AiPanel() {
           <Space orientation="vertical" size={2}>
             <Text strong>Default API model</Text>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              Used by the optional HTTP fallback path.
+              Used by API-backed provider integrations.
             </Text>
           </Space>
           <Space.Compact>
@@ -366,36 +364,6 @@ export function AiPanel() {
           onClear={onClearKey}
         />
       </Space>
-
-      <div
-        style={{
-          marginTop: 16,
-          paddingTop: 12,
-          borderTop: '1px solid var(--ant-color-border-secondary, #f0f0f0)',
-          display: 'flex',
-          alignItems: 'flex-start',
-          gap: 12,
-        }}
-      >
-        <Space orientation="vertical" size={2} style={{ flex: 1 }}>
-          <Text strong>Use HTTP fallback</Text>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            When both CLI channels fail, fall back to the configured OpenAI / Anthropic / Ollama
-            HTTP path.
-          </Text>
-        </Space>
-        <Switch
-          checked={httpFallback}
-          onChange={async (v) => {
-            try {
-              await setHttpFallback(v);
-              message.success(v ? 'HTTP fallback enabled' : 'HTTP fallback off');
-            } catch (err) {
-              message.error(`Could not save preference: ${err}`);
-            }
-          }}
-        />
-      </div>
     </Card>
   );
 }

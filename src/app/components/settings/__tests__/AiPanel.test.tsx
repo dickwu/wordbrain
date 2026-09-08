@@ -135,7 +135,7 @@ describe('AiPanel', () => {
     });
   });
 
-  it('shows the HTTP-fallback toggle (off by default)', async () => {
+  it('does not expose the removed HTTP fallback toggle', async () => {
     vi.mocked(aiProviderStatus).mockResolvedValue({
       providers: [
         { channel: 'claude-p', binary: 'claude', available: true, resolved_path: '/x' },
@@ -146,10 +146,8 @@ describe('AiPanel', () => {
 
     renderPanel();
     await waitFor(() => {
-      expect(screen.getByText(/Use HTTP fallback/i)).toBeDefined();
+      expect(screen.queryByText(/Use HTTP fallback/i)).toBeNull();
     });
-    const toggle = screen.getByRole('switch');
-    expect(toggle.getAttribute('aria-checked')).toBe('false');
   });
 
   it('lets the Codex auth button run when only a CLI token exists', async () => {

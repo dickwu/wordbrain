@@ -4,7 +4,29 @@ All notable changes to WordBrain are documented in this file. Format loosely fol
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — v0.1.1
+## [0.4.0] — 2026-09-05
+
+### Added
+
+- Daily practice sessions with saved progress, configurable time budgets, and optional form recall.
+- Saved focus meanings and answer snapshots for offline review, with independent schedules for
+  meaning and form cards.
+- Durable Story answers and Writing submissions, including retrying pending AI feedback without
+  duplicating the learner's original work.
+- Per-direction practice evidence in word profiles and explicit known / learning / unknown controls.
+
+### Fixed
+
+- Persist the complete FSRS card state, including learning steps, across database round trips.
+- Protect review operations with stable identities and revision checks.
+- Migrate legacy schedules to a separate versioned database, retain the source database, and
+  re-establish incomplete legacy scheduler state through actual reviews.
+- Keep manual vocabulary classifications intact when recording exposure or practice.
+- Report partial EPUB import failures and show unsaved reader edits.
+- Keep release version files and the Rust lockfile aligned; reject existing release tags before
+  editing files and push the release commit/tag atomically.
+
+## Earlier v0.1.1 development notes
 
 Phase 9 — auto-update UI, Homebrew distribution, end-user README.
 

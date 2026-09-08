@@ -5,7 +5,7 @@ import { AddWordInput } from './AddWordInput';
 
 const { Text } = Typography;
 
-export type StateFilter = 'all' | 'known' | 'learning';
+export type StateFilter = 'all' | 'unknown' | 'learning' | 'known';
 
 interface WordsToolbarProps {
   stateFilter: StateFilter;
@@ -24,6 +24,7 @@ interface WordsToolbarProps {
 
 const STATE_OPTIONS = [
   { value: 'all', label: 'All' },
+  { value: 'unknown', label: 'Unknown' },
   { value: 'known', label: 'Known' },
   { value: 'learning', label: 'Learning' },
 ];

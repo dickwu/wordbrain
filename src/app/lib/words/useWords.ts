@@ -3,7 +3,7 @@ import { isTauri, markKnownIpc, unmarkKnownIpc } from '@/app/lib/ipc';
 import { useWordStore } from '@/app/stores/wordStore';
 import { useUsageStore } from '@/app/stores/usageStore';
 import { bulkUnmarkWords, listWords, setUserNote, setWordState } from './api';
-import type { ListWordsFilter, WordRecord } from './types';
+import type { ListWordsFilter, WordRecord, WordState } from './types';
 
 const WORDS_ROOT_KEY = ['words'] as const;
 
@@ -14,7 +14,7 @@ export function useWordsQuery(filter: ListWordsFilter): UseQueryResult<WordRecor
       if (!isTauri()) return [];
       const rows = await listWords(filter);
       // Mirror server-confirmed usage_count into the usageStore so the
-      // Story / Writing sidebars (and the Level column itself) render in
+      // Story / Writing sidebars and the practice-count column render in
       // O(1) without a second IPC round-trip.
       useUsageStore.getState().setMany(rows.map((r) => [r.id, r.usageCount] as const));
       return rows;
@@ -30,7 +30,7 @@ export function useUnmarkMutation() {
       await unmarkKnownIpc(lemma);
     },
     onSuccess: (_data, lemma) => {
-      useWordStore.getState().unmark(lemma);
+      useWordStore.getState().setState(lemma, 'unknown');
     },
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: WORDS_ROOT_KEY });
@@ -69,7 +69,7 @@ export function useMarkKnownMutation() {
       await markKnownIpc(lemma, source ?? 'manual_list');
     },
     onSuccess: (_data, { lemma }) => {
-      useWordStore.getState().markKnown(lemma);
+      useWordStore.getState().setState(lemma, 'known');
     },
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: WORDS_ROOT_KEY });
@@ -82,7 +82,7 @@ export function useMarkKnownMutation() {
 
 export interface SetStateVars {
   lemma: string;
-  state: 'known' | 'learning';
+  state: WordState;
 }
 
 export function useSetStateMutation() {

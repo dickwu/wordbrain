@@ -1,86 +1,67 @@
-# Release testing — WordBrain
+# WordBrain release validation
 
-End-to-end checks run before every release. Cross-platform bundles are produced
-by `.github/workflows/release.yml` when a `v*` tag is pushed; the manual steps
-below verify the auto-updater end-to-end on macOS (A10 of the plan).
+Run releases from a clean, reviewed checkout. `scripts/publish.sh <new-version> --ci`
+updates app/Tauri/Cargo versions and Cargo.lock, commits the version decision,
+and pushes the branch and tag atomically. GitHub Actions builds all three desktop
+platforms, publishes the release, and triggers the Homebrew cask update.
 
-## 1. Preflight (any machine)
-
-```bash
-# Pubkey parity + sign/verify smoke test + latest.json sanity check.
-scripts/test-updater.sh
-```
-
-Expected: all three checks green. This is also wired as a step in
-`.github/workflows/ci.yml` — commit locally before pushing a tag.
-
-## 2. Full build dry-run (macOS)
+## Before tagging
 
 ```bash
-# 0.0.9 seed build — this is the artifact we install first.
-scripts/publish.sh --keygen               # only if .omc/updater/wordbrain.key is absent
-scripts/publish.sh 0.0.9                  # produces dmg + signed .app.tar.gz
-
-# Install the dmg, launch WordBrain once, then quit.
-open src-tauri/target/universal-apple-darwin/release/bundle/dmg/WordBrain_0.0.9_universal.dmg
+bun install --frozen-lockfile
+bun run format:check
+bun run test
+bunx tsc --noEmit
+bun run build
+python3 scripts/test_publish.py
+bash -n scripts/publish.sh
+cd src-tauri
+cargo fmt --check
+cargo check --locked
+cargo test --locked
 ```
 
-## 3. Upgrade target build (macOS)
+The publish regression tests use disposable local Git repositories. They verify
+that duplicate local/remote tags and older versions leave files and commits
+untouched, and that a successful version commit includes the refreshed lockfile.
+Their package tools are stubs; the real locked Cargo checks above remain required.
 
-```bash
-# 0.1.0 target — signs + produces latest.json in dist-release/.
-scripts/publish.sh 0.1.0
-```
+For desktop acceptance, launch a debug build with `WORDBRAIN_DATA_DIR` pointing at
+a disposable directory. Verify first launch, legacy migration, persisted review
+and practice sessions, offline answers, and restart behavior using the scenarios
+in [the memory test specification](wordbrain-memory-test-spec.md). Do not point a
+development migration at a user's live database.
 
-Confirm `dist-release/latest.json` advertises `"version": "0.1.0"` with a
-non-empty `platforms.darwin-universal.signature`.
+## Signing and updater checks
 
-## 4. Local updater endpoint
+Keep the existing signing key. GitHub's `TAURI_SIGNING_PRIVATE_KEY` secret contains
+the key file's raw contents; do not add another base64 layer or print private keys
+to logs. The public key in `tauri.conf.json` must continue matching existing installs.
 
-Point the installed v0.0.9 app at a local file server that serves
-`latest.json` and the signed bundle:
+`bundle.createUpdaterArtifacts: true` generates updater signatures alongside
+bundles. The published manifest currently supports macOS, with `darwin-aarch64`
+and `darwin-x86_64` pointing to the same universal `.app.tar.gz`. Windows MSI and
+Linux DEB/AppImage downloads remain available. See [Tauri's updater documentation](https://v2.tauri.app/plugin/updater/).
 
-```bash
-cd dist-release
-python3 -m http.server 8787 &
-# In another shell, override endpoints on the running app:
-#   - Edit ~/Library/Application\ Support/com.lifefarmer.wordbrain/settings.json
-#     temporarily, OR
-#   - Recompile 0.0.9 with "endpoints" set to "http://localhost:8787/latest.json"
-open -a WordBrain
-```
+Use `scripts/test-updater.sh` only after checking its seed/target arguments and
+local artifact paths. It can check key parity and a signing fixture when local
+key tooling is available; it does not establish that an installed app downloaded,
+verified, installed, and restarted into the published release.
 
-Expected behaviour:
+## After tagging
 
-1. On launch, WordBrain fetches `http://localhost:8787/latest.json`.
-2. The updater plugin validates the signature against the pubkey in
-   `tauri.conf.json`.
-3. Dialog offers "Install and restart"; clicking it applies the patch.
-4. Re-launching reports `0.1.0` in the About menu.
+1. Watch the `release` run for the exact new tag and commit. All macOS universal,
+   Windows, and Linux build jobs and the publish job must succeed.
+2. Download `latest.json` from that release and check the version, nonempty macOS
+   signatures, and URLs resolving to the same release's updater artifact.
+3. Verify the release contains a universal DMG, app archive/signature, Windows MSI,
+   Linux DEB, and AppImage. Do not infer successful publication from a pushed tag.
+4. Watch `Update Homebrew Cask`; verify `dickwu/homebrew-tap/Casks/wordbrain.rb`
+   has the new version and the published DMG's SHA-256.
+5. Record whether an actual in-app install/restart was tested. Keep manifest,
+   signature, and installation evidence distinct.
 
-If the signature check fails the updater silently ignores the upgrade — check
-`~/Library/Logs/com.lifefarmer.wordbrain/*.log` for the validation error.
-
-## 5. Cross-platform matrix
-
-The release workflow runs the same `bun run tauri build` on:
-
-| OS             | bundles                | runner          |
-| -------------- | ---------------------- | --------------- |
-| macOS-latest   | `app,dmg,updater`      | universal-apple |
-| Ubuntu-22.04   | `deb,appimage,updater` | x86_64 linux    |
-| Windows-latest | `msi,updater`          | x86_64 MSVC     |
-
-All three must be green before `publish` uploads artifacts + `latest.json` to
-the tagged GitHub Release.
-
-## 6. Post-release
-
-```bash
-# Bump the Homebrew cask (homebrew/wordbrain.rb) with the new version + sha256:
-SHA="$(shasum -a 256 dist-release/WordBrain_0.1.0_universal.dmg | awk '{print $1}')"
-gsed -i "s/sha256 :no_check/sha256 \"$SHA\"/" homebrew/wordbrain.rb
-```
-
-Push the formula to `dickwu/homebrew-tap` so that
-`brew install --cask dickwu/tap/wordbrain` resolves the new version.
+For a failed build before publication, repair the branch and retry only when the
+workflow still builds the intended commit. Never move an already published tag.
+After the new app has written to `wordbrain-v2.db`, use a forward fix; restoring
+the old database would discard subsequent learning data.

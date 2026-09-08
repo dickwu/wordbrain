@@ -6,12 +6,16 @@ import {
   createEmptyCard,
   fsrs as buildFsrs,
   Rating,
+  State,
   type Card,
   type FSRS,
+  type FSRSParameters,
   type Grade,
 } from 'ts-fsrs';
 
 export type SrsRating = 'again' | 'hard' | 'good' | 'easy';
+export type CardKind = 'meaning_recall' | 'form_recall';
+export type SrsCardState = State.New | State.Learning | State.Review | State.Relearning;
 
 /** Integer codes the Rust `srs_review_log.rating` column stores. */
 export const RATING_CODE: Record<SrsRating, number> = {
@@ -27,6 +31,13 @@ export const RATING_LABEL: Record<SrsRating, string> = {
   good: 'Good',
   easy: 'Easy',
 };
+
+export const CARD_STATE = {
+  new: State.New,
+  learning: State.Learning,
+  review: State.Review,
+  relearning: State.Relearning,
+} as const;
 
 const RATING_ENUM: Record<SrsRating, Grade> = {
   again: Rating.Again as Grade,
@@ -44,25 +55,42 @@ const RATING_ENUM: Record<SrsRating, Grade> = {
 export interface PersistedCard {
   word_id: number;
   lemma: string;
+  card_kind?: CardKind;
+  state?: SrsCardState;
   stability: number;
   difficulty: number;
   elapsed_days: number;
   scheduled_days: number;
+  learning_steps?: number;
   reps: number;
   lapses: number;
   last_review: number | null;
   due: number;
+  revision?: number;
+  schedule_epoch?: number;
+  scheduler_version?: string;
+  params_json?: string | null;
+  prompt_json?: string | null;
+  enabled?: boolean;
+  legacy_status?: string | null;
 }
 
-/** Subset of ts-fsrs `Card` that Rust persists. */
+/** Complete ts-fsrs card state that Rust persists for revision-CAS writes. */
 export interface SchedulingUpdate {
+  state: SrsCardState;
   stability: number;
   difficulty: number;
   elapsed_days: number;
   scheduled_days: number;
+  learning_steps: number;
+  reps: number;
+  lapses: number;
+  last_review: number | null;
   /** Epoch-ms of the next due time. */
   due: number;
 }
+
+export type RatingPreview = Record<SrsRating, SchedulingUpdate>;
 
 /**
  * Inflate a persisted row into a ts-fsrs `Card`.
@@ -73,23 +101,26 @@ export interface SchedulingUpdate {
  * review path. Only cards that have already been reviewed carry their
  * persisted FSRS memory state forward.
  */
-export function cardFromPersisted(row: PersistedCard): Card {
-  if (row.reps === 0) {
+export function cardFromPersisted(row: PersistedCard, referenceMs?: number): Card {
+  if (row.reps === 0 || row.legacy_status === 'needs_rebaseline') {
     // Rehydrate a fresh-from-Rust card. ts-fsrs's createEmptyCard() produces
     // state=New + stability=0 which the scheduler will initialise on first
     // review — our persisted stability/difficulty are the add_to_srs
     // placeholders (0 / 5), not meaningful memory state yet.
-    const fresh = createEmptyCard();
-    fresh.due = new Date(row.due);
+    const fresh = createEmptyCard(referenceMs ? new Date(referenceMs) : new Date(row.due));
+    fresh.state = State.New;
+    fresh.learning_steps = 0;
     return fresh;
   }
   const base = createEmptyCard();
   return {
     ...base,
+    state: row.state ?? State.Review,
     stability: row.stability,
     difficulty: row.difficulty,
     elapsed_days: row.elapsed_days,
     scheduled_days: row.scheduled_days,
+    learning_steps: row.learning_steps ?? 0,
     reps: row.reps,
     lapses: row.lapses,
     last_review: row.last_review ? new Date(row.last_review) : undefined,
@@ -100,18 +131,30 @@ export function cardFromPersisted(row: PersistedCard): Card {
 /** Flatten a ts-fsrs `Card` back into the serialisable update payload. */
 export function updateFromCard(card: Card): SchedulingUpdate {
   return {
+    state: card.state,
     stability: card.stability,
     difficulty: card.difficulty,
     elapsed_days: Math.round(card.elapsed_days),
     scheduled_days: Math.round(card.scheduled_days),
+    learning_steps: card.learning_steps,
+    reps: card.reps,
+    lapses: card.lapses,
+    last_review: card.last_review ? card.last_review.getTime() : null,
     due: card.due.getTime(),
   };
 }
 
 let _scheduler: FSRS | null = null;
-function scheduler(): FSRS {
+function scheduler(params?: Partial<FSRSParameters>): FSRS {
+  if (params) return buildFsrs({ enable_fuzz: false, ...params });
   if (!_scheduler) _scheduler = buildFsrs({ enable_fuzz: false });
   return _scheduler;
+}
+
+export function parseSchedulerParams(paramsJson?: string | null): Partial<FSRSParameters> {
+  if (!paramsJson) return {};
+  const parsed = JSON.parse(paramsJson) as Partial<FSRSParameters>;
+  return { enable_fuzz: false, ...parsed };
 }
 
 /**
@@ -124,8 +167,24 @@ export function schedule(
   rating: SrsRating,
   nowMs: number
 ): SchedulingUpdate {
-  const card = cardFromPersisted(persisted);
+  const card = cardFromPersisted(persisted, nowMs);
   const now = new Date(nowMs);
-  const result = scheduler().next(card, now, RATING_ENUM[rating]);
+  const result = scheduler(parseSchedulerParams(persisted.params_json)).next(
+    card,
+    now,
+    RATING_ENUM[rating]
+  );
   return updateFromCard(result.card);
+}
+
+export function previewSchedule(persisted: PersistedCard, nowMs: number): RatingPreview {
+  const card = cardFromPersisted(persisted, nowMs);
+  const now = new Date(nowMs);
+  const preview = scheduler(parseSchedulerParams(persisted.params_json)).repeat(card, now);
+  return {
+    again: updateFromCard(preview[Rating.Again].card),
+    hard: updateFromCard(preview[Rating.Hard].card),
+    good: updateFromCard(preview[Rating.Good].card),
+    easy: updateFromCard(preview[Rating.Easy].card),
+  };
 }

@@ -11,7 +11,7 @@ import {
   WORD_HIGHLIGHT_REBUILD,
   type WordHighlightClickPayload,
 } from '@/app/components/reader/WordHighlightExtension';
-import { useWordStore, isReaderTokenKnown } from '@/app/stores/wordStore';
+import { useWordStore, getReaderTokenState } from '@/app/stores/wordStore';
 import { lemmatize } from '@/app/lib/tokenizer';
 import { WordLookupModal, normalizeLookupQuery } from '@/app/components/dictionary/WordLookupModal';
 import {
@@ -22,6 +22,7 @@ import {
   type WritingFeedbackIpc,
 } from '@/app/lib/ipc';
 import { useUsageStore } from '@/app/stores/usageStore';
+import { recoveryStorageKey } from '@/app/lib/recovery-storage';
 import { SynonymSpanExtension } from './SynonymSpanExtension';
 import { WritingFeedbackPanel } from './WritingFeedbackPanel';
 import { diffWords } from './diff';
@@ -30,6 +31,24 @@ const { Title, Text } = Typography;
 
 const WINDOW_DAYS_DEFAULT = 14;
 const SIDEBAR_LIMIT = 50;
+const WRITING_DRAFT_STORAGE_PREFIX = 'writingDraft:';
+
+interface FrozenWritingSubmission {
+  operationId: string;
+  attemptId: string;
+  rawText: string;
+  tiptapJson: string;
+}
+
+interface WritingDraftState {
+  wordId: number;
+  lemma: string;
+  rawText: string;
+  tiptapJson: string;
+  updatedAt: number;
+  pending?: FrozenWritingSubmission | null;
+  feedback?: WritingFeedbackIpc | null;
+}
 
 interface WritingViewProps {
   /** Optional override of the recent-words window (default 14d). */
@@ -44,8 +63,10 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
   const [activeIdx, setActiveIdx] = useState<number>(0);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<WritingFeedbackIpc | null>(null);
+  const [pendingSubmission, setPendingSubmission] = useState<FrozenWritingSubmission | null>(null);
   const [wordLookup, setWordLookup] = useState<WordHighlightClickPayload | null>(null);
   const editorRef = useRef<Editor | null>(null);
+  const activeWordRef = useRef<RecentWordIpc | null>(null);
   const version = useWordStore((s) => s.version);
 
   const fetchRecent = useCallback(async () => {
@@ -59,7 +80,7 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
       setRecent(rows);
       setActiveIdx((idx) => (idx >= rows.length ? 0 : idx));
     } catch (err) {
-      message.error(`Recent practice words failed: ${err}`);
+      message.error(`Practice words failed: ${err}`);
     } finally {
       setLoading(false);
     }
@@ -70,6 +91,9 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
   }, [fetchRecent]);
 
   const activeWord = recent[activeIdx] ?? null;
+  useEffect(() => {
+    activeWordRef.current = activeWord;
+  }, [activeWord]);
 
   // Tiptap editor — same WordHighlight setup as ReaderPane so unknowns light
   // up live, plus our synonym span extension parses `[a, b, c]` brackets.
@@ -80,7 +104,7 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
         placeholder: 'Write a sentence using the highlighted target word — submit when ready.',
       }),
       WordHighlightExtension.configure({
-        isKnown: isReaderTokenKnown,
+        getState: getReaderTokenState,
         onClickUnknown: (payload) => setWordLookup(payload),
       }),
       SynonymSpanExtension.configure({
@@ -88,6 +112,7 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
           setWordLookup({
             lemma: payload.lemma,
             surface: payload.lemma,
+            state: getReaderTokenState(payload.lemma, payload.lemma),
             from: payload.from,
             to: payload.to,
             rect: payload.rect,
@@ -113,12 +138,44 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
   const activeWordLemma = activeWord?.lemma ?? '';
   useEffect(() => {
     if (!editor || activeWordId === null) return;
+    const saved = readWritingDraft(activeWordId);
     const seed = `${activeWordLemma}: `;
-    editor.commands.setContent(seed, { emitUpdate: false });
+    const restoredJson = saved?.pending?.tiptapJson ?? saved?.tiptapJson;
+    const restoredText = saved?.pending?.rawText ?? saved?.rawText ?? seed;
+    setEditorContent(editor, restoredJson, restoredText);
     editor.commands.focus('end');
-    setFeedback(null);
+    setPendingSubmission(saved?.pending ?? null);
+    if (saved?.feedback) {
+      setFeedback(saved.feedback);
+    } else if (saved?.pending && activeWord) {
+      setFeedback(makePendingWritingFeedback(activeWord, saved.pending));
+    } else {
+      setFeedback(null);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor, activeWordId]);
+
+  useEffect(() => {
+    if (!editor) return;
+    const persist = () => {
+      const word = activeWordRef.current;
+      if (!word) return;
+      const existing = readWritingDraft(word.id);
+      writeWritingDraft(word.id, {
+        wordId: word.id,
+        lemma: word.lemma,
+        rawText: editor.getText(),
+        tiptapJson: JSON.stringify(editor.getJSON()),
+        updatedAt: Date.now(),
+        pending: existing?.pending ?? null,
+        feedback: existing?.feedback ?? null,
+      });
+    };
+    editor.on('update', persist);
+    return () => {
+      editor.off('update', persist);
+    };
+  }, [editor]);
 
   // Rebuild WordHighlight decorations whenever the known-set changes.
   useEffect(() => {
@@ -128,15 +185,37 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
 
   const onSubmit = useCallback(async () => {
     if (!editor || !activeWord) return;
-    const raw = editor.getText().trim();
+    const currentRaw = editor.getText().trim();
+    const frozen = pendingSubmission ?? {
+      operationId: makeClientId('writing-op'),
+      attemptId: makeClientId('writing-attempt'),
+      rawText: currentRaw,
+      tiptapJson: JSON.stringify(editor.getJSON()),
+    };
+    const raw = frozen.rawText.trim();
     if (raw.length < 5) {
       message.warning('Write at least one full sentence first.');
       return;
     }
+    const draft: WritingDraftState = {
+      wordId: activeWord.id,
+      lemma: activeWord.lemma,
+      rawText: frozen.rawText,
+      tiptapJson: frozen.tiptapJson,
+      updatedAt: Date.now(),
+      pending: frozen,
+      feedback: makePendingWritingFeedback(activeWord, frozen),
+    };
+    writeWritingDraft(activeWord.id, draft);
+    setPendingSubmission(frozen);
+    setFeedback(draft.feedback ?? null);
+
     if (!isTauri()) {
-      // Browser-dev preview: fake a feedback object so the layout renders.
       const corrected = raw;
-      setFeedback({
+      const out: WritingFeedbackIpc = {
+        operation_id: frozen.operationId,
+        attempt_id: frozen.attemptId,
+        status: 'completed',
         material_id: -1,
         corrected_text: corrected,
         diff_spans: diffWords(raw, corrected).map((d) => ({
@@ -149,41 +228,79 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
         usage_explanation: '(dev mode — Tauri shell required for AI grading)',
         synonym_spans: [],
         new_usage_count: activeWord.usageCount + 1,
+      };
+      setPendingSubmission(null);
+      setFeedback(out);
+      writeWritingDraft(activeWord.id, {
+        ...draft,
+        pending: null,
+        feedback: out,
+        updatedAt: Date.now(),
       });
       return;
     }
     setSubmitting(true);
     try {
-      const tiptapJson = editor.getJSON();
       const out = await submitWriting({
         target_word_id: activeWord.id,
-        raw_text: raw,
-        tiptap_json: JSON.stringify(tiptapJson),
+        raw_text: frozen.rawText,
+        tiptap_json: frozen.tiptapJson,
+        operation_id: frozen.operationId,
+        attempt_id: frozen.attemptId,
       });
+      setPendingSubmission(out.status === 'pending_feedback' ? frozen : null);
       setFeedback(out);
-      // Mirror the new server-confirmed usage_count into the local store so
-      // the WordsView Level chip + sidebar level chip update without a full
-      // refetch round-trip.
-      useUsageStore.getState().setUsage(activeWord.id, out.new_usage_count);
-      // Refresh the sidebar so ordering + counts update + advance to the
-      // next word in the queue.
-      await fetchRecent();
-      setActiveIdx((idx) => Math.min(idx + 1, Math.max(0, recent.length - 1)));
+      writeWritingDraft(activeWord.id, {
+        ...draft,
+        pending: out.status === 'pending_feedback' ? frozen : null,
+        feedback: out,
+        updatedAt: Date.now(),
+      });
+      if (out.status === 'completed') {
+        const confirmedUsageCount = Math.max(activeWord.usageCount, out.new_usage_count);
+        useUsageStore.getState().setUsage(activeWord.id, confirmedUsageCount);
+        setRecent((rows) =>
+          rows.map((row) =>
+            row.id === activeWord.id
+              ? {
+                  ...row,
+                  usageCount: Math.max(row.usageCount, confirmedUsageCount),
+                  level: Math.min(10, Math.max(0, Math.max(row.usageCount, confirmedUsageCount))),
+                }
+              : row
+          )
+        );
+      }
     } catch (err) {
       message.error(`Writing submit failed: ${err}`);
+      setPendingSubmission(frozen);
+      const pending = makePendingWritingFeedback(activeWord, frozen);
+      setFeedback(pending);
+      writeWritingDraft(activeWord.id, {
+        ...draft,
+        pending: frozen,
+        feedback: pending,
+        updatedAt: Date.now(),
+      });
     } finally {
       setSubmitting(false);
     }
-  }, [editor, activeWord, message, fetchRecent, recent.length]);
+  }, [editor, activeWord, pendingSubmission, message]);
 
   const onAcceptRewrite = useCallback(() => {
-    if (!editor || !feedback) return;
+    if (!editor || !feedback || feedback.status !== 'completed') return;
     editor.commands.setContent(feedback.corrected_text, { emitUpdate: true });
     editor.commands.focus('end');
+    if (activeWord) clearWritingDraft(activeWord.id);
+    setPendingSubmission(null);
     setFeedback(null);
-  }, [editor, feedback]);
+  }, [editor, feedback, activeWord]);
 
-  const onKeepMine = useCallback(() => setFeedback(null), []);
+  const onKeepMine = useCallback(() => {
+    if (activeWord && feedback?.status === 'completed') clearWritingDraft(activeWord.id);
+    setPendingSubmission(null);
+    setFeedback(null);
+  }, [activeWord, feedback]);
 
   const openSelectedWord = () => {
     const surface = window.getSelection?.()?.toString().trim() ?? '';
@@ -192,6 +309,7 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
     setWordLookup({
       lemma: lemmatize(normalized),
       surface,
+      state: getReaderTokenState(lemmatize(normalized), surface),
       from: 0,
       to: 0,
       rect: { x: 0, y: 0, width: 0, height: 0 },
@@ -211,12 +329,12 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
         }}
       >
         <Text type="secondary" style={{ fontSize: 12 }}>
-          Recent practice words ({recent.length})
+          Practice queue ({recent.length})
         </Text>
         {recent.length === 0 && !loading ? (
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description="No recent words in window"
+            description="No practice words available"
             style={{ marginTop: 12 }}
           />
         ) : (
@@ -245,7 +363,7 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
             Writing<em>.</em>
           </h1>
           <p className="page-sub">
-            Pick a recent word, write one sentence using it, get word-usage feedback.
+            Pick a practice word, write one sentence using it, get word-usage feedback.
           </p>
         </div>
       </div>
@@ -267,7 +385,7 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
               <Space size={8} style={{ marginBottom: 8 }}>
                 <Text strong>Target:</Text>
                 <Tag color="blue">{activeWord.lemma}</Tag>
-                <Tag>level {activeWord.level}</Tag>
+                <Tag>{practiceCountLabel(activeWord.usageCount)}</Tag>
               </Space>
               <div style={{ position: 'relative' }} onDoubleClick={openSelectedWord}>
                 <EditorContent
@@ -300,13 +418,22 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
                   onClick={onSubmit}
                   disabled={!activeWord}
                 >
-                  Submit for grading
+                  {pendingSubmission ? 'Retry feedback' : 'Submit for grading'}
                 </Button>
                 <Button onClick={() => setActiveIdx((i) => Math.min(i + 1, recent.length - 1))}>
                   Next word
                 </Button>
               </Space>
-              {feedback && (
+              {feedback?.status === 'pending_feedback' && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ marginTop: 12 }}
+                  title="Saved awaiting feedback"
+                  description="Your original sentence is saved. Retry when feedback is available."
+                />
+              )}
+              {feedback?.status === 'completed' && (
                 <WritingFeedbackPanel
                   feedback={feedback}
                   onAcceptRewrite={onAcceptRewrite}
@@ -315,12 +442,79 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
               )}
             </>
           ) : (
-            <Empty description="No recent words yet — read more material to populate the practice queue." />
+            <Empty description="Add a word to learning to begin writing practice." />
           )}
         </div>
       </div>
     </div>
   );
+}
+
+function makePendingWritingFeedback(
+  activeWord: RecentWordIpc,
+  submission: FrozenWritingSubmission
+): WritingFeedbackIpc {
+  return {
+    operation_id: submission.operationId,
+    attempt_id: submission.attemptId,
+    status: 'pending_feedback',
+    material_id: -1,
+    corrected_text: submission.rawText,
+    diff_spans: [],
+    usage_verdict: 'ambiguous',
+    usage_explanation: 'Saved awaiting feedback. Retry when the AI runner is available.',
+    synonym_spans: [],
+    new_usage_count: activeWord.usageCount,
+  };
+}
+
+function writingDraftKey(wordId: number): string {
+  return recoveryStorageKey(`${WRITING_DRAFT_STORAGE_PREFIX}${wordId}`);
+}
+
+function readWritingDraft(wordId: number): WritingDraftState | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(writingDraftKey(wordId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as WritingDraftState;
+    if (parsed?.wordId !== wordId || typeof parsed.rawText !== 'string') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeWritingDraft(wordId: number, draft: WritingDraftState): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.setItem(writingDraftKey(wordId), JSON.stringify(draft));
+}
+
+function clearWritingDraft(wordId: number): void {
+  if (typeof window === 'undefined') return;
+  window.localStorage.removeItem(writingDraftKey(wordId));
+}
+
+function setEditorContent(
+  editor: Editor,
+  tiptapJson: string | undefined,
+  fallbackText: string
+): void {
+  if (tiptapJson) {
+    try {
+      editor.commands.setContent(JSON.parse(tiptapJson), { emitUpdate: false });
+      return;
+    } catch {
+      // Fall back to text below.
+    }
+  }
+  editor.commands.setContent(fallbackText, { emitUpdate: false });
+}
+
+function makeClientId(prefix: string): string {
+  const random =
+    globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  return `${prefix}-${random}`;
 }
 
 function SidebarRow({
@@ -357,9 +551,14 @@ function SidebarRow({
       }}
     >
       <span style={{ fontWeight: active ? 600 : 400 }}>{row.lemma}</span>
-      <Tag style={{ marginRight: 0 }}>lvl {row.level}</Tag>
+      <Tag style={{ marginRight: 0 }}>{practiceCountLabel(row.usageCount)}</Tag>
     </div>
   );
+}
+
+function practiceCountLabel(count: number): string {
+  const safe = Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0;
+  return `${safe} practice ${safe === 1 ? 'event' : 'events'}`;
 }
 
 export default WritingView;

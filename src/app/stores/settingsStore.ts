@@ -10,9 +10,13 @@ import {
 import type { AiProvider } from '@/app/lib/dict';
 
 const AUTO_UPDATE_KEY = 'phase9.auto_update_enabled';
-const HTTP_FALLBACK_KEY = 'learn_loop.http_fallback_enabled';
 const AI_PROVIDER_KEY = 'ai.default_provider';
 const AI_MODELS_KEY = 'ai.default_models';
+export const LEARNING_DAILY_BUDGET_MINUTES_KEY = 'learning.policy.session_minutes';
+export const LEARNING_FORM_RECALL_ENABLED_KEY = 'learning.policy.form_recall_enabled';
+export const LEARNING_TIMEZONE_KEY = 'learning.policy.timezone';
+
+export type DailyLearningBudgetMinutes = 5 | 10 | 15;
 
 interface SettingsState {
   /** True while the store is still reading persisted values from IPC. */
@@ -22,13 +26,14 @@ interface SettingsState {
    * regardless of this flag. */
   autoUpdateEnabled: boolean;
   setAutoUpdate: (v: boolean) => Promise<void>;
-  /** When true, AI calls fall back to the configured HTTP provider after both
-   * CLI channels (`claude -p`, `codex exec`) fail. Off by default — the
-   * learning loop is meant to stay local-first. */
-  httpFallbackEnabled: boolean;
-  setHttpFallback: (v: boolean) => Promise<void>;
   aiProvider: AiProvider;
   aiModels: Record<AiProvider, string>;
+  dailyLearningBudgetMinutes: DailyLearningBudgetMinutes;
+  setDailyLearningBudgetMinutes: (minutes: DailyLearningBudgetMinutes) => Promise<void>;
+  formRecallEnabled: boolean;
+  setFormRecallEnabled: (enabled: boolean) => Promise<void>;
+  learningTimezone: string;
+  setLearningTimezone: (timezone: string) => Promise<void>;
   setAiProvider: (provider: AiProvider) => Promise<void>;
   setAiModel: (provider: AiProvider, model: string) => Promise<void>;
   /** Read the persisted values from SQLite via IPC. Safe to call multiple times. */
@@ -38,9 +43,11 @@ interface SettingsState {
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   loading: true,
   autoUpdateEnabled: true,
-  httpFallbackEnabled: false,
   aiProvider: DEFAULT_AI_PROVIDER,
   aiModels: DEFAULT_AI_MODEL,
+  dailyLearningBudgetMinutes: 10,
+  formRecallEnabled: false,
+  learningTimezone: defaultLearningTimezone(),
   setAutoUpdate: async (v) => {
     set({ autoUpdateEnabled: v });
     if (isTauri()) {
@@ -51,13 +58,45 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       }
     }
   },
-  setHttpFallback: async (v) => {
-    set({ httpFallbackEnabled: v });
+  setDailyLearningBudgetMinutes: async (minutes) => {
+    const prev = get().dailyLearningBudgetMinutes;
+    set({ dailyLearningBudgetMinutes: minutes });
     if (isTauri()) {
       try {
-        await setSetting(HTTP_FALLBACK_KEY, v);
+        await setSetting(LEARNING_DAILY_BUDGET_MINUTES_KEY, minutes);
       } catch (err) {
-        console.error('[wordbrain] persist http-fallback setting failed', err);
+        set({ dailyLearningBudgetMinutes: prev });
+        console.error('[wordbrain] persist daily learning budget failed', err);
+        throw err;
+      }
+    }
+  },
+  setFormRecallEnabled: async (enabled) => {
+    const prev = get().formRecallEnabled;
+    set({ formRecallEnabled: enabled });
+    if (isTauri()) {
+      try {
+        await setSetting(LEARNING_FORM_RECALL_ENABLED_KEY, enabled);
+      } catch (err) {
+        set({ formRecallEnabled: prev });
+        console.error('[wordbrain] persist form recall policy failed', err);
+        throw err;
+      }
+    }
+  },
+  setLearningTimezone: async (timezone) => {
+    if (!isValidLearningTimezone(timezone)) {
+      throw new Error(`Invalid learning timezone: ${timezone}`);
+    }
+    const prev = get().learningTimezone;
+    set({ learningTimezone: timezone });
+    if (isTauri()) {
+      try {
+        await setSetting(LEARNING_TIMEZONE_KEY, timezone);
+      } catch (err) {
+        set({ learningTimezone: prev });
+        console.error('[wordbrain] persist learning timezone failed', err);
+        throw err;
       }
     }
   },
@@ -91,20 +130,19 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       return;
     }
     try {
-      const [autoRaw, httpRaw, providerRaw, modelsRaw] = await Promise.all([
-        getSetting(AUTO_UPDATE_KEY),
-        getSetting(HTTP_FALLBACK_KEY),
-        getSetting(AI_PROVIDER_KEY),
-        getSetting(AI_MODELS_KEY),
-      ]);
+      const [autoRaw, providerRaw, modelsRaw, budgetRaw, formRecallRaw, timezoneRaw] =
+        await Promise.all([
+          getSetting(AUTO_UPDATE_KEY),
+          getSetting(AI_PROVIDER_KEY),
+          getSetting(AI_MODELS_KEY),
+          getSetting(LEARNING_DAILY_BUDGET_MINUTES_KEY),
+          getSetting(LEARNING_FORM_RECALL_ENABLED_KEY),
+          getSetting(LEARNING_TIMEZONE_KEY),
+        ]);
       const next: Partial<SettingsState> = { loading: false };
       if (autoRaw !== null && autoRaw !== undefined) {
         const parsed = JSON.parse(autoRaw);
         if (typeof parsed === 'boolean') next.autoUpdateEnabled = parsed;
-      }
-      if (httpRaw !== null && httpRaw !== undefined) {
-        const parsed = JSON.parse(httpRaw);
-        if (typeof parsed === 'boolean') next.httpFallbackEnabled = parsed;
       }
       if (providerRaw !== null && providerRaw !== undefined) {
         const parsed = JSON.parse(providerRaw);
@@ -113,6 +151,22 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       if (modelsRaw !== null && modelsRaw !== undefined) {
         next.aiModels = normalizeAiModels(JSON.parse(modelsRaw));
       }
+      if (budgetRaw !== null && budgetRaw !== undefined) {
+        const parsed = JSON.parse(budgetRaw);
+        if (isDailyLearningBudgetMinutes(parsed)) next.dailyLearningBudgetMinutes = parsed;
+      }
+      if (formRecallRaw !== null && formRecallRaw !== undefined) {
+        const parsed = JSON.parse(formRecallRaw);
+        if (typeof parsed === 'boolean') next.formRecallEnabled = parsed;
+      }
+      if (timezoneRaw !== null && timezoneRaw !== undefined) {
+        const parsed = JSON.parse(timezoneRaw);
+        if (typeof parsed === 'string' && isValidLearningTimezone(parsed)) {
+          next.learningTimezone = parsed;
+        }
+      } else {
+        await setSetting(LEARNING_TIMEZONE_KEY, get().learningTimezone);
+      }
       set(next);
     } catch (err) {
       console.warn('[wordbrain] settings hydrate skipped', err);
@@ -120,3 +174,22 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
   },
 }));
+
+function isDailyLearningBudgetMinutes(value: unknown): value is DailyLearningBudgetMinutes {
+  return value === 5 || value === 10 || value === 15;
+}
+
+function defaultLearningTimezone(): string {
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return isValidLearningTimezone(timezone) ? timezone : 'UTC';
+}
+
+function isValidLearningTimezone(timezone: string): boolean {
+  if (!timezone.trim()) return false;
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: timezone }).format(new Date(0));
+    return true;
+  } catch {
+    return false;
+  }
+}

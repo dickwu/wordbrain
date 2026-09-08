@@ -198,15 +198,15 @@ pub async fn save_material_on_conn(
         }
 
         // 3. Unknown count = distinct lemmas attached to this material whose
-        //    state is not 'known'. We count learning + unknown as "still not
-        //    known" so the library view and recommender agree on ratio.
+        //    state is still strictly 'unknown'. Learning words are already in
+        //    the explicit study set and render as their own reader state.
         let mut rows = conn
             .query(
                 "SELECT COUNT(DISTINCT wm.word_id) \
                   FROM word_materials wm \
                   JOIN words w ON w.id = wm.word_id \
                   WHERE wm.material_id = ?1 \
-                    AND w.state <> 'known' \
+                    AND w.state = 'unknown' \
                     AND NOT EXISTS (SELECT 1 FROM known_names kn WHERE kn.name = w.lemma)",
                 turso::params![material_id],
             )
@@ -268,7 +268,7 @@ pub async fn list_materials_on_conn(conn: &Connection) -> DbResult<Vec<MaterialS
                                FROM word_materials wm \
                                JOIN words w ON w.id = wm.word_id \
                               WHERE wm.material_id = m.id \
-                                AND w.state <> 'known' \
+                                AND w.state = 'unknown' \
                                 AND NOT EXISTS \
                                   (SELECT 1 FROM known_names kn WHERE kn.name = w.lemma)), 0) \
                       AS unknown_count \
@@ -317,7 +317,7 @@ pub async fn list_child_materials_on_conn(
                                FROM word_materials wm \
                                JOIN words w ON w.id = wm.word_id \
                               WHERE wm.material_id = m.id \
-                                AND w.state <> 'known' \
+                                AND w.state = 'unknown' \
                                 AND NOT EXISTS \
                                   (SELECT 1 FROM known_names kn WHERE kn.name = w.lemma)), 0) \
                       AS unknown_count \
@@ -429,13 +429,13 @@ pub async fn materials_for_word(lemma: &str) -> DbResult<Vec<MaterialForWord>> {
 }
 
 // ---------------------------------------------------------------------------
-// Auto-exposure: bump counters on close + auto-graduate.
+// Material close: bump counters only.
 // ---------------------------------------------------------------------------
 
-/// Increment `exposure_count` on every lemma in this material, then auto-
-/// graduate (unknown→learning, learning→known) any row whose counter meets
-/// the threshold. Returns the lemmas that graduated in each direction so the
-/// UI can surface a "graduated N words — undo?" toast.
+/// Increment `exposure_count` on every lemma in this material. Exposure is
+/// evidence, not a classifier transition: explicit user actions and SRS own
+/// state changes. The returned graduation vectors remain for IPC
+/// compatibility and are always empty in the no-auto-promotion scheme.
 pub async fn record_material_close_on_conn(
     conn: &Connection,
     material_id: i64,
@@ -462,80 +462,9 @@ pub async fn record_material_close_on_conn(
         )
         .await?;
 
-        // IMPORTANT: we process `learning → known` BEFORE `unknown → learning`
-        // so each material-close only advances a lemma by a single stage. If
-        // we ran them in the other order, the 5th close would promote a fresh
-        // word all the way from `unknown` through `learning` to `known` in a
-        // single atomic UPDATE because the row already satisfies the second
-        // predicate by the time we evaluate it.
-
-        // 3a. Promote learning → known (only rows that were ALREADY learning
-        //     at the top of this close transition).
-        let mut rows = conn
-            .query(
-                "SELECT w.lemma FROM words w \
-                   JOIN word_materials wm ON wm.word_id = w.id \
-                  WHERE wm.material_id = ?1 \
-                    AND w.state = 'learning' \
-                    AND w.exposure_count >= ?2 \
-                    AND NOT EXISTS (SELECT 1 FROM known_names kn WHERE kn.name = w.lemma)",
-                turso::params![material_id, threshold],
-            )
-            .await?;
-        let mut graduated_known = Vec::new();
-        while let Some(row) = rows.next().await? {
-            graduated_known.push(row.get::<String>(0)?);
-        }
-        drop(rows);
-        if !graduated_known.is_empty() {
-            conn.execute(
-                "UPDATE words \
-                    SET state = 'known', state_source = 'auto_exposure', \
-                        marked_known_at = ?1, updated_at = ?1 \
-                  WHERE id IN (SELECT wm.word_id FROM word_materials wm \
-                                WHERE wm.material_id = ?2) \
-                    AND state = 'learning' \
-                    AND exposure_count >= ?3 \
-                    AND NOT EXISTS (SELECT 1 FROM known_names kn WHERE kn.name = words.lemma)",
-                turso::params![now, material_id, threshold],
-            )
-            .await?;
-        }
-
-        // 3b. Promote unknown → learning.
-        let mut rows = conn
-            .query(
-                "SELECT w.lemma FROM words w \
-                   JOIN word_materials wm ON wm.word_id = w.id \
-                  WHERE wm.material_id = ?1 \
-                    AND w.state = 'unknown' \
-                    AND w.exposure_count >= ?2 \
-                    AND NOT EXISTS (SELECT 1 FROM known_names kn WHERE kn.name = w.lemma)",
-                turso::params![material_id, threshold],
-            )
-            .await?;
-        let mut graduated_learning = Vec::new();
-        while let Some(row) = rows.next().await? {
-            graduated_learning.push(row.get::<String>(0)?);
-        }
-        drop(rows);
-        if !graduated_learning.is_empty() {
-            conn.execute(
-                "UPDATE words \
-                    SET state = 'learning', state_source = 'auto_exposure', updated_at = ?1 \
-                  WHERE id IN (SELECT wm.word_id FROM word_materials wm \
-                                WHERE wm.material_id = ?2) \
-                    AND state = 'unknown' \
-                    AND exposure_count >= ?3 \
-                    AND NOT EXISTS (SELECT 1 FROM known_names kn WHERE kn.name = words.lemma)",
-                turso::params![now, material_id, threshold],
-            )
-            .await?;
-        }
-
         Ok(MaterialCloseOutcome {
-            graduated_to_learning: graduated_learning,
-            graduated_to_known: graduated_known,
+            graduated_to_learning: Vec::new(),
+            graduated_to_known: Vec::new(),
             exposure_threshold: threshold,
         })
     }
@@ -648,7 +577,7 @@ pub async fn recommend_next_on_conn(
                                FROM word_materials wm \
                                JOIN words w ON w.id = wm.word_id \
                               WHERE wm.material_id = m.id \
-                                AND w.state <> 'known' \
+                                AND w.state = 'unknown' \
                                 AND NOT EXISTS \
                                   (SELECT 1 FROM known_names kn WHERE kn.name = w.lemma)), 0) \
                       AS unknown_count \

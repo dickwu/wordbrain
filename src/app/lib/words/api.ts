@@ -9,10 +9,7 @@ export async function bulkUnmarkWords(lemmas: string[]): Promise<number> {
   return invoke<number>('bulk_unmark_known', { lemmas });
 }
 
-export async function setWordState(
-  lemma: string,
-  state: Extract<WordState, 'known' | 'learning'>
-): Promise<void> {
+export async function setWordState(lemma: string, state: WordState): Promise<void> {
   return invoke<void>('set_word_state', { lemma, state });
 }
 

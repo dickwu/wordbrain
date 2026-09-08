@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { App as AntApp, ConfigProvider } from 'antd';
 import { WordsTable } from '../WordsTable';
-import { levelFromUsage, type WordRecord } from '@/app/lib/words/types';
+import { practiceCountFromUsage, type WordRecord } from '@/app/lib/words/types';
 
 function rec(overrides: Partial<WordRecord>): WordRecord {
   return {
@@ -38,38 +38,39 @@ function renderTable(rows: WordRecord[]) {
   );
 }
 
-describe('levelFromUsage', () => {
-  it('caps at 10', () => {
-    expect(levelFromUsage(25)).toBe(10);
-    expect(levelFromUsage(10)).toBe(10);
-    expect(levelFromUsage(11)).toBe(10);
+describe('practiceCountFromUsage', () => {
+  it('preserves actual practice counts without a mastery cap', () => {
+    expect(practiceCountFromUsage(25)).toBe(25);
+    expect(practiceCountFromUsage(10)).toBe(10);
+    expect(practiceCountFromUsage(11)).toBe(11);
   });
   it('floors negatives + non-finite to 0', () => {
-    expect(levelFromUsage(-1)).toBe(0);
-    expect(levelFromUsage(NaN)).toBe(0);
-    expect(levelFromUsage(Infinity)).toBe(0);
+    expect(practiceCountFromUsage(-1)).toBe(0);
+    expect(practiceCountFromUsage(NaN)).toBe(0);
+    expect(practiceCountFromUsage(Infinity)).toBe(0);
   });
-  it('passes through 0..9 unchanged', () => {
-    for (let i = 0; i < 10; i++) expect(levelFromUsage(i)).toBe(i);
+  it('floors fractional counts to whole persisted evidence', () => {
+    expect(practiceCountFromUsage(3.8)).toBe(3);
   });
 });
 
-describe('WordsTable Level column', () => {
-  it('renders a Level header', () => {
+describe('WordsTable practice-count column', () => {
+  it('renders a Practice count header', () => {
     renderTable([rec({ usageCount: 3 })]);
-    expect(screen.getByText('Level')).toBeDefined();
+    expect(screen.getByText('Practice count')).toBeDefined();
   });
 
-  it('renders MIN(10, usageCount) in the Level cell', () => {
+  it('renders the actual practice count as evidence without a mastery cap', () => {
     renderTable([
       rec({ id: 1, lemma: 'alpha', usageCount: 0 }),
-      rec({ id: 2, lemma: 'bravo', usageCount: 7 }),
+      rec({ id: 2, lemma: 'bravo', usageCount: 1 }),
       rec({ id: 3, lemma: 'charlie', usageCount: 25 }),
     ]);
-    // AntD Tag renders the level number as visible text, with aria-label
-    // e.g. "level 7" — assert the chip values exist for each row.
-    expect(screen.getByLabelText('level 0')).toBeDefined();
-    expect(screen.getByLabelText('level 7')).toBeDefined();
-    expect(screen.getByLabelText('level 10')).toBeDefined();
+    expect(screen.getByLabelText('0 practice uses')).toBeDefined();
+    expect(screen.getByLabelText('1 practice use')).toBeDefined();
+    expect(screen.getByLabelText('25 practice uses')).toBeDefined();
+    expect(screen.getByText('0 uses')).toBeDefined();
+    expect(screen.getByText('1 use')).toBeDefined();
+    expect(screen.getByText('25 uses')).toBeDefined();
   });
 });

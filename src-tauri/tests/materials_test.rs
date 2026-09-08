@@ -100,7 +100,7 @@ async fn save_material_persists_rows_and_edges() {
 }
 
 #[tokio::test]
-async fn known_names_do_not_count_or_auto_graduate() {
+async fn known_names_do_not_count_or_auto_promote() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("wordbrain.db");
     let conn = open(&db_path).await;
@@ -131,10 +131,8 @@ async fn known_names_do_not_count_or_auto_graduate() {
     let outcome = materials::record_material_close_on_conn(&conn, out.material_id, 1)
         .await
         .unwrap();
-    assert_eq!(
-        outcome.graduated_to_learning,
-        vec!["serendipity".to_string()]
-    );
+    assert!(outcome.graduated_to_learning.is_empty());
+    assert!(outcome.graduated_to_known.is_empty());
 
     let mut rows = conn
         .query(
@@ -151,19 +149,18 @@ async fn known_names_do_not_count_or_auto_graduate() {
 }
 
 // ---------------------------------------------------------------------------
-// AC4: closing a material auto-graduates words at the threshold.
+// AC4/T07: closing a material records exposure evidence without changing state.
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn material_close_auto_graduates_at_threshold() {
+async fn material_close_records_exposure_without_auto_promotion() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("wordbrain.db");
     let conn = open(&db_path).await;
     schema::apply(&conn).await.unwrap();
 
-    // One material that contains "serendipity". We close it THRESHOLD times so
-    // the word auto-graduates (the plan reuses a single material for clarity;
-    // in production each close is a different material but the SQL is the same).
+    // One material that contains "serendipity". Repeated closes may increase
+    // exposure evidence, but state changes require an explicit user/SRS action.
     let input = mk_input(
         "graduation doc",
         "serendipity is a rare word.",
@@ -175,8 +172,7 @@ async fn material_close_auto_graduates_at_threshold() {
 
     let threshold = 5_i64;
 
-    // First 4 closes: still unknown.
-    for _ in 0..4 {
+    for _ in 0..6 {
         let outcome = materials::record_material_close_on_conn(&conn, saved.material_id, threshold)
             .await
             .unwrap();
@@ -184,26 +180,23 @@ async fn material_close_auto_graduates_at_threshold() {
         assert!(outcome.graduated_to_known.is_empty());
     }
 
-    // 5th close: unknown → learning.
-    let outcome = materials::record_material_close_on_conn(&conn, saved.material_id, threshold)
+    let mut rows = conn
+        .query(
+            "SELECT state, state_source, exposure_count FROM words WHERE lemma = 'serendipity'",
+            (),
+        )
         .await
         .unwrap();
-    assert_eq!(
-        outcome.graduated_to_learning,
-        vec!["serendipity".to_string()]
-    );
-    assert!(outcome.graduated_to_known.is_empty());
+    let row = rows.next().await.unwrap().unwrap();
+    let state: String = row.get(0).unwrap();
+    let source: Option<String> = row.get(1).unwrap();
+    let exposure_count: i64 = row.get(2).unwrap();
+    assert_eq!(state, "unknown");
+    assert_eq!(source.as_deref(), Some("import"));
+    assert_eq!(exposure_count, 6);
 
-    // 6th close: learning → known.
-    let outcome = materials::record_material_close_on_conn(&conn, saved.material_id, threshold)
-        .await
-        .unwrap();
-    assert!(outcome.graduated_to_learning.is_empty());
-    assert_eq!(outcome.graduated_to_known, vec!["serendipity".to_string()]);
-
-    // Confirm final state persisted via the words helper.
     let known = words::get_all_known_lemmas_on_conn(&conn).await.unwrap();
-    assert!(known.contains(&"serendipity".to_string()));
+    assert!(!known.contains(&"serendipity".to_string()));
 }
 
 #[tokio::test]
@@ -223,7 +216,7 @@ async fn undo_graduation_reverts_state() {
         .unwrap();
 
     let thr = 1_i64;
-    // one close → ephemeral promoted to 'learning' via auto_exposure
+    // The legacy undo remains a safe no-op after no-auto-promotion closes.
     materials::record_material_close_on_conn(&conn, saved.material_id, thr)
         .await
         .unwrap();

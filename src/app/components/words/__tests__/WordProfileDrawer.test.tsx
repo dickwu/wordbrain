@@ -37,6 +37,17 @@ const PROFILE_FIXTURE = {
   marked_known_at: null,
   user_note: 'lucky accident',
   srs: {
+    card_kind: 'meaning_recall',
+    revision: 3,
+    prompt_json: JSON.stringify({
+      focus_sense: 'pleasant discovery by chance',
+      gloss: 'pleasant discovery by chance',
+      part_of_speech: 'noun',
+      accepted_forms: ['lucky accident'],
+      context: 'A useful lucky accident.',
+      provenance: 'dictionary',
+    }),
+    enabled: true,
     stability: 2.5,
     difficulty: 5.1,
     scheduled_days: 2,
@@ -44,14 +55,97 @@ const PROFILE_FIXTURE = {
     lapses: 1,
     last_review: Date.now() - 86_400_000,
     due: Date.now() + 86_400_000,
+    schedule_epoch: 0,
+    legacy_status: null,
   },
-  recent_reviews: [
-    { rating: 3, reviewed_at: Date.now() - 86_400_000, prev_stability: 1.2, new_stability: 2.5 },
+  srs_cards: [
     {
+      card_kind: 'meaning_recall',
+      revision: 3,
+      prompt_json: JSON.stringify({
+        focus_sense: 'pleasant discovery by chance',
+        gloss: 'pleasant discovery by chance',
+        part_of_speech: 'noun',
+        accepted_forms: ['lucky accident'],
+        context: 'A useful lucky accident.',
+        provenance: 'dictionary',
+      }),
+      enabled: true,
+      stability: 2.5,
+      difficulty: 5.1,
+      scheduled_days: 2,
+      reps: 3,
+      lapses: 1,
+      last_review: Date.now() - 86_400_000,
+      due: Date.now() + 86_400_000,
+      schedule_epoch: 0,
+      legacy_status: null,
+    },
+    {
+      card_kind: 'form_recall',
+      revision: 2,
+      prompt_json: JSON.stringify({
+        focus_sense: 'serendipity',
+        gloss: 'word form for a pleasant accident',
+        part_of_speech: 'noun',
+        accepted_forms: ['serendipity'],
+        context: null,
+        provenance: 'dictionary',
+      }),
+      enabled: true,
+      stability: 1.4,
+      difficulty: 6.2,
+      scheduled_days: 1,
+      reps: 1,
+      lapses: 0,
+      last_review: Date.now() - 2 * 86_400_000,
+      due: Date.now() + 2 * 86_400_000,
+      schedule_epoch: 0,
+      legacy_status: null,
+    },
+  ],
+  recent_reviews: [
+    {
+      card_kind: 'meaning_recall',
+      schedule_epoch: 0,
+      operation_id: 'op-1',
+      rating: 3,
+      reviewed_at: Date.now() - 86_400_000,
+      prev_stability: 1.2,
+      new_stability: 2.5,
+      legacy_status: null,
+    },
+    {
+      card_kind: 'form_recall',
+      schedule_epoch: 0,
+      operation_id: 'op-2',
       rating: 1,
       reviewed_at: Date.now() - 2 * 86_400_000,
       prev_stability: 2.0,
       new_stability: 1.2,
+      legacy_status: null,
+    },
+  ],
+  recent_attempts: [
+    {
+      card_kind: 'meaning_recall',
+      activity: 'typed_recall',
+      outcome: 'correct',
+      rating: 3,
+      assisted: false,
+      revealed_before_answer: false,
+      occurred_at: Date.now() - 60_000,
+      material_id: null,
+    },
+    {
+      card_kind: 'form_recall',
+      activity: 'mcq',
+      outcome: 'correct',
+      rating: null,
+      assisted: true,
+      revealed_before_answer: false,
+      occurred_at: Date.now() - 120_000,
+      material_id: null,
     },
   ],
   lookup: {
@@ -73,6 +167,9 @@ beforeEach(() => {
   invokeMock.mockReset();
   invokeMock.mockImplementation(async (cmd: string) => {
     if (cmd === 'word_profile') return PROFILE_FIXTURE;
+    if (cmd === 'update_learning_card_prompt') {
+      return { revision: 4, schedule_epoch: 0, replayed: false };
+    }
     throw new Error(`unexpected cmd ${cmd}`);
   });
 });
@@ -98,7 +195,7 @@ async function renderDrawer() {
       </AntApp>
     </ConfigProvider>
   );
-  await waitFor(() => expect(screen.getByText('Memory')).toBeDefined());
+  await waitFor(() => expect(screen.getByText('Memory evidence')).toBeDefined());
   return { ...utils, onOpenMaterial, onLookup };
 }
 
@@ -142,10 +239,15 @@ describe('WordProfileDrawer', () => {
     expect(screen.getByText('serendipity')).toBeDefined();
     expect(screen.getByText('learning')).toBeDefined();
     expect(screen.getByText('“lucky accident”')).toBeDefined();
-    // Memory section with review history.
+    // Memory section with per-direction review history.
     expect(screen.getByText('reps 3')).toBeDefined();
+    expect(screen.getAllByText('meaning recall').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('form recall').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('Good')).toBeDefined();
     expect(screen.getByText('Again')).toBeDefined();
+    expect(screen.getByText('Practice evidence')).toBeDefined();
+    expect(screen.getByText('independent')).toBeDefined();
+    expect(screen.getByText('assisted')).toBeDefined();
     // Encounters + practice trail.
     expect(screen.getByText(/Where you met it · 1/)).toBeDefined();
     expect(screen.getByText('Reef Essay')).toBeDefined();
@@ -168,5 +270,90 @@ describe('WordProfileDrawer', () => {
     const { onLookup } = await renderDrawer();
     fireEvent.click(screen.getByText('Dictionary'));
     expect(onLookup).toHaveBeenCalledWith('serendipity');
+  });
+
+  it('saves accepted-answer corrections without replacing the focus epoch', async () => {
+    await renderDrawer();
+    fireEvent.click(screen.getAllByText('Edit prompt')[0]);
+
+    fireEvent.change(screen.getByLabelText('Accepted forms'), {
+      target: { value: 'lucky accident, happy chance' },
+    });
+    fireEvent.click(screen.getByText('Save correction'));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith(
+        'update_learning_card_prompt',
+        expect.objectContaining({
+          input: expect.objectContaining({
+            lemma: 'serendipity',
+            card_kind: 'meaning_recall',
+            expected_revision: 3,
+            expected_schedule_epoch: 0,
+            edit_kind: 'answer_correction',
+            prompt: expect.objectContaining({
+              focus_sense: 'pleasant discovery by chance',
+              accepted_forms: ['lucky accident', 'happy chance'],
+            }),
+          }),
+        })
+      )
+    );
+  });
+
+  it('requires explicit confirmation before replacing the focus sense', async () => {
+    await renderDrawer();
+    fireEvent.click(screen.getAllByText('Edit prompt')[0]);
+
+    fireEvent.click(screen.getByText('Replace focus'));
+    fireEvent.change(screen.getByLabelText('Focus sense'), {
+      target: { value: 'unexpected useful coincidence' },
+    });
+    fireEvent.click(screen.getByText('Review replacement'));
+
+    await waitFor(() =>
+      expect(screen.getAllByText('Replace this learning focus?').length).toBeGreaterThan(0)
+    );
+    fireEvent.click(screen.getByText('Replace focus sense'));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith(
+        'update_learning_card_prompt',
+        expect.objectContaining({
+          input: expect.objectContaining({
+            lemma: 'serendipity',
+            card_kind: 'meaning_recall',
+            expected_revision: 3,
+            expected_schedule_epoch: 0,
+            edit_kind: 'focus_sense_replacement',
+            prompt: expect.objectContaining({
+              focus_sense: 'unexpected useful coincidence',
+            }),
+          }),
+        })
+      )
+    );
+  });
+
+  it('reloads the profile when a prompt edit is stale', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'word_profile') return PROFILE_FIXTURE;
+      if (cmd === 'update_learning_card_prompt') throw new Error('stale_revision');
+      throw new Error(`unexpected cmd ${cmd}`);
+    });
+
+    await renderDrawer();
+    const profileCallsBefore = invokeMock.mock.calls.filter(
+      ([cmd]) => cmd === 'word_profile'
+    ).length;
+    fireEvent.click(screen.getAllByText('Edit prompt')[0]);
+    fireEvent.click(screen.getByText('Save correction'));
+
+    await waitFor(() => {
+      const profileCallsAfter = invokeMock.mock.calls.filter(
+        ([cmd]) => cmd === 'word_profile'
+      ).length;
+      expect(profileCallsAfter).toBeGreaterThan(profileCallsBefore);
+    });
   });
 });

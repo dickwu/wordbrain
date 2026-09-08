@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { Button, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { levelFromUsage, type WordRecord } from '@/app/lib/words/types';
+import { practiceCountFromUsage, type WordRecord, type WordState } from '@/app/lib/words/types';
 import { WordNoteCell } from './WordNoteCell';
 import { WordStateCell } from './WordStateCell';
 
@@ -13,7 +13,7 @@ interface WordsTableProps {
   selection: Set<string>;
   onSelectionChange: (next: Set<string>) => void;
   onUnmark: (lemma: string) => void;
-  onStateChange: (lemma: string, state: 'known' | 'learning') => void;
+  onStateChange: (lemma: string, state: WordState) => void;
   onNoteSave: (lemma: string, note: string | null) => Promise<void> | void;
   /** Open the full word-profile drawer (encounters, SRS history, practice). */
   onDrillLemma?: (lemma: string) => void;
@@ -107,20 +107,17 @@ export function WordsTable({
       sorter: (a, b) => a.exposureCount - b.exposureCount,
     },
     {
-      // Learning-loop "Level" — derived as MIN(10, usage_count). Drives the
-      // Story / Writing recent-words sidebar; sortable so users can find
-      // their lowest-level practice candidates fast.
-      title: 'Level',
+      title: 'Practice count',
       dataIndex: 'usageCount',
-      key: 'level',
-      width: 90,
+      key: 'usageCount',
+      width: 120,
       sorter: (a, b) => a.usageCount - b.usageCount,
       render: (_: unknown, r: WordRecord) => {
-        const level = levelFromUsage(r.usageCount);
-        const color = level >= 8 ? 'green' : level >= 4 ? 'gold' : level > 0 ? 'blue' : 'default';
+        const count = practiceCountFromUsage(r.usageCount);
+        const color = count >= 8 ? 'green' : count >= 4 ? 'gold' : count > 0 ? 'blue' : 'default';
         return (
-          <Tag color={color} aria-label={`level ${level}`}>
-            {level}
+          <Tag color={color} aria-label={`${count} practice ${count === 1 ? 'use' : 'uses'}`}>
+            {count} {count === 1 ? 'use' : 'uses'}
           </Tag>
         );
       },
@@ -137,7 +134,7 @@ export function WordsTable({
       width: 100,
       render: (_: unknown, r: WordRecord) => (
         <Button size="small" danger onClick={() => onUnmark(r.lemma)}>
-          Unmark
+          Set unknown
         </Button>
       ),
     },

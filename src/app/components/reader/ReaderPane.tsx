@@ -10,7 +10,7 @@ import {
   WORD_HIGHLIGHT_REBUILD,
   type WordHighlightClickPayload,
 } from './WordHighlightExtension';
-import { useWordStore, isReaderTokenKnown } from '@/app/stores/wordStore';
+import { useWordStore, getReaderTokenState } from '@/app/stores/wordStore';
 import { lemmatize } from '@/app/lib/tokenizer';
 import { WordLookupModal, normalizeLookupQuery } from '@/app/components/dictionary/WordLookupModal';
 
@@ -27,15 +27,17 @@ export function ReaderPane({
   onDrillLemma,
 }: ReaderPaneProps) {
   const [lookup, setLookup] = useState<WordHighlightClickPayload | null>(null);
+  const [dirty, setDirty] = useState(false);
   const version = useWordStore((s) => s.version);
   const paintBudgetRef = useRef<number>(0);
+  const contentRef = useRef(initialContent);
 
   const editor = useEditor({
     extensions: [
       StarterKit,
       Placeholder.configure({ placeholder }),
       WordHighlightExtension.configure({
-        isKnown: isReaderTokenKnown,
+        getState: getReaderTokenState,
         onClickUnknown: setLookup,
       }),
     ],
@@ -46,7 +48,18 @@ export function ReaderPane({
         class: 'wb-reader-surface',
       },
     },
+    onUpdate: ({ editor: instance }) => {
+      setDirty(instance.getText() !== contentRef.current);
+    },
   });
+
+  useEffect(() => {
+    if (!editor) return;
+    if (initialContent === contentRef.current) return;
+    contentRef.current = initialContent;
+    editor.commands.setContent(initialContent, { emitUpdate: false });
+    setDirty(false);
+  }, [editor, initialContent]);
 
   // Rebuild decorations whenever the known-set changes (mark-known mutations bump version).
   useEffect(() => {
@@ -80,6 +93,7 @@ export function ReaderPane({
     setLookup({
       lemma: lemmatize(normalized),
       surface,
+      state: getReaderTokenState(lemmatize(normalized), surface),
       from: 0,
       to: 0,
       rect: { x: 0, y: 0, width: 0, height: 0 },
@@ -88,6 +102,11 @@ export function ReaderPane({
 
   return (
     <div className="wb-reader-shell" onDoubleClick={openSelectedWord}>
+      {dirty && (
+        <div className="wb-reader-dirty" role="status">
+          Unsaved reader edits
+        </div>
+      )}
       <EditorContent editor={editor} className="wb-reader-prose" />
       {lookup && editor && (
         <WordLookupModal
@@ -101,6 +120,20 @@ export function ReaderPane({
       )}
       <style>{`
         .wb-reader-shell { position: relative; }
+        .wb-reader-dirty {
+          position: sticky;
+          top: 0;
+          z-index: 2;
+          float: right;
+          margin: 0 0 8px 12px;
+          border: 1px solid var(--rule);
+          border-radius: 999px;
+          background: var(--paper-2);
+          color: var(--ink-2);
+          font-family: var(--sans);
+          font-size: 11px;
+          padding: 3px 8px;
+        }
         .wb-reader-prose .ProseMirror,
         .wb-reader-prose .wb-reader-surface {
           font-family: var(--serif);

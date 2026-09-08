@@ -1,5 +1,5 @@
 // Mirrors the server-side `words.usage_count` for the words/word the renderer
-// has touched recently, so the Words view + sidebar level chips can render
+// has touched recently, so the Words view + sidebar practice chips can render
 // with one O(1) lookup instead of waiting on a refetch.
 //
 // The store is intentionally lazy — entries are inserted only after a
@@ -14,7 +14,6 @@
 
 import { create } from 'zustand';
 import { isTauri, registerWordUseIpc, type UsageSurface } from '@/app/lib/ipc';
-import { levelFromUsage } from '@/app/lib/words/types';
 
 interface UsageState {
   /** word_id → server-confirmed usage_count */
@@ -24,7 +23,6 @@ interface UsageState {
   setUsage: (wordId: number, usageCount: number) => void;
   setMany: (entries: Iterable<[number, number]>) => void;
   getUsage: (wordId: number) => number | undefined;
-  getLevel: (wordId: number) => number;
   reset: () => void;
 }
 
@@ -55,7 +53,6 @@ export const useUsageStore = create<UsageState>((set, get) => ({
     });
   },
   getUsage: (wordId) => get().byId.get(wordId),
-  getLevel: (wordId) => levelFromUsage(get().byId.get(wordId) ?? 0),
   reset: () => set({ byId: new Map(), version: 0 }),
 }));
 

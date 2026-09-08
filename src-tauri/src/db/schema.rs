@@ -138,29 +138,136 @@ pub async fn apply(conn: &Connection) -> DbResult<()> {
     conn.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS srs_schedule (
-          word_id          INTEGER PRIMARY KEY REFERENCES words(id) ON DELETE CASCADE,
-          stability        REAL    NOT NULL,
-          difficulty       REAL    NOT NULL,
-          elapsed_days     INTEGER NOT NULL,
-          scheduled_days   INTEGER NOT NULL,
-          reps             INTEGER NOT NULL DEFAULT 0,
-          lapses           INTEGER NOT NULL DEFAULT 0,
-          last_review      INTEGER,
-          due              INTEGER NOT NULL
+          word_id           INTEGER NOT NULL REFERENCES words(id) ON DELETE CASCADE,
+          card_kind         TEXT    NOT NULL DEFAULT 'meaning_recall'
+                            CHECK(card_kind IN ('meaning_recall','form_recall')),
+          state             INTEGER NOT NULL DEFAULT 0,
+          learning_steps    INTEGER NOT NULL DEFAULT 0,
+          stability         REAL    NOT NULL,
+          difficulty        REAL    NOT NULL,
+          elapsed_days      INTEGER NOT NULL,
+          scheduled_days    INTEGER NOT NULL,
+          reps              INTEGER NOT NULL DEFAULT 0,
+          lapses            INTEGER NOT NULL DEFAULT 0,
+          last_review       INTEGER,
+          due               INTEGER NOT NULL,
+          revision          INTEGER NOT NULL DEFAULT 0,
+          schedule_epoch    INTEGER NOT NULL DEFAULT 0,
+          scheduler_version TEXT    NOT NULL DEFAULT 'ts-fsrs',
+          params_json       TEXT    NOT NULL DEFAULT '{}',
+          prompt_json       TEXT    NOT NULL DEFAULT '{}',
+          enabled           INTEGER NOT NULL DEFAULT 1,
+          legacy_status     TEXT,
+          legacy_snapshot_json TEXT,
+          created_at        INTEGER NOT NULL DEFAULT 0,
+          updated_at        INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (word_id, card_kind)
         );
-        CREATE INDEX IF NOT EXISTS idx_srs_due ON srs_schedule(due);
+        CREATE INDEX IF NOT EXISTS idx_srs_due ON srs_schedule(enabled, due);
 
         CREATE TABLE IF NOT EXISTS srs_review_log (
-          id             INTEGER PRIMARY KEY AUTOINCREMENT,
-          word_id        INTEGER NOT NULL REFERENCES words(id),
-          rating         INTEGER NOT NULL,
-          reviewed_at    INTEGER NOT NULL,
-          prev_stability REAL,
-          new_stability  REAL
+          id                INTEGER PRIMARY KEY AUTOINCREMENT,
+          word_id           INTEGER NOT NULL REFERENCES words(id),
+          card_kind         TEXT    NOT NULL DEFAULT 'meaning_recall'
+                            CHECK(card_kind IN ('meaning_recall','form_recall')),
+          schedule_epoch    INTEGER NOT NULL DEFAULT 0,
+          operation_id      TEXT,
+          rating            INTEGER NOT NULL,
+          reviewed_at       INTEGER NOT NULL,
+          prev_stability    REAL,
+          new_stability     REAL,
+          before_json       TEXT,
+          after_json        TEXT,
+          params_json       TEXT,
+          scheduler_version TEXT,
+          legacy_status     TEXT
         );
+        CREATE INDEX IF NOT EXISTS idx_srs_review_word_kind_time
+            ON srs_review_log(word_id, card_kind, reviewed_at DESC);
         ",
     )
     .await?;
+
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS learning_sessions (
+          session_id     TEXT PRIMARY KEY,
+          policy_version TEXT NOT NULL,
+          timezone       TEXT NOT NULL,
+          learning_day   TEXT NOT NULL,
+          plan_json      TEXT NOT NULL,
+          status         TEXT NOT NULL DEFAULT 'active'
+                         CHECK(status IN ('active','paused','completed','failed')),
+          created_at     INTEGER NOT NULL,
+          updated_at     INTEGER NOT NULL,
+          due_total      INTEGER NOT NULL DEFAULT 0,
+          due_remaining  INTEGER NOT NULL DEFAULT 0,
+          budget_task_count INTEGER NOT NULL DEFAULT 0,
+          completed_budget_count INTEGER NOT NULL DEFAULT 0,
+          session_minutes INTEGER NOT NULL DEFAULT 10,
+          daily_new_limit INTEGER NOT NULL DEFAULT 5
+        );
+
+        CREATE TABLE IF NOT EXISTS learning_operations (
+          operation_id      TEXT PRIMARY KEY,
+          kind              TEXT NOT NULL,
+          input_fingerprint TEXT NOT NULL,
+          status            TEXT NOT NULL CHECK(status IN ('pending','completed','failed')),
+          response_json     TEXT,
+          error             TEXT,
+          created_at        INTEGER NOT NULL,
+          updated_at        INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS practice_attempts (
+          attempt_id              TEXT PRIMARY KEY,
+          operation_id            TEXT NOT NULL REFERENCES learning_operations(operation_id),
+          session_id              TEXT REFERENCES learning_sessions(session_id),
+          item_id                 TEXT,
+          word_id                 INTEGER NOT NULL REFERENCES words(id),
+          card_kind               TEXT CHECK(card_kind IN ('meaning_recall','form_recall')),
+          activity                TEXT NOT NULL,
+          outcome                 TEXT NOT NULL,
+          rating                  INTEGER,
+          assisted                INTEGER NOT NULL DEFAULT 0,
+          revealed_before_answer  INTEGER NOT NULL DEFAULT 0,
+          answer_json             TEXT,
+          feedback_json           TEXT,
+          occurred_at             INTEGER NOT NULL,
+          duration_ms             INTEGER,
+          material_id             INTEGER REFERENCES materials(id) ON DELETE SET NULL,
+          prompt_version          TEXT,
+          card_revision           INTEGER,
+          UNIQUE(operation_id, word_id, activity)
+        );
+        CREATE INDEX IF NOT EXISTS idx_practice_attempts_word_time
+            ON practice_attempts(word_id, occurred_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_learning_sessions_status_day
+            ON learning_sessions(status, learning_day, updated_at);
+        ",
+    )
+    .await?;
+
+    // Internal v2 development builds briefly created `learning_sessions`
+    // without these aggregate fields. Add them here as canonical startup
+    // migrations so resume/hydration queries work immediately after
+    // `schema::apply`.
+    for (column, definition) in [
+        ("due_total", "INTEGER NOT NULL DEFAULT 0"),
+        ("due_remaining", "INTEGER NOT NULL DEFAULT 0"),
+        ("budget_task_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("completed_budget_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("session_minutes", "INTEGER NOT NULL DEFAULT 10"),
+        ("daily_new_limit", "INTEGER NOT NULL DEFAULT 5"),
+    ] {
+        if !column_exists(conn, "learning_sessions", column).await? {
+            conn.execute(
+                &format!("ALTER TABLE learning_sessions ADD COLUMN {column} {definition}"),
+                (),
+            )
+            .await?;
+        }
+    }
 
     // 4.6 Key-value settings
     conn.execute_batch(
@@ -171,6 +278,13 @@ pub async fn apply(conn: &Connection) -> DbResult<()> {
           updated_at INTEGER NOT NULL
         );
         ",
+    )
+    .await?;
+
+    conn.execute(
+        "INSERT INTO settings (key, value, updated_at) VALUES ('schema_version', '2', 0) \
+         ON CONFLICT(key) DO UPDATE SET value = '2'",
+        (),
     )
     .await?;
 

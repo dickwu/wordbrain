@@ -31,6 +31,12 @@ describe('settingsStore', () => {
       if (cmd === 'get_setting' && args.key === 'phase9.auto_update_enabled') {
         return JSON.stringify(false);
       }
+      if (cmd === 'get_setting' && args.key === 'learning.policy.session_minutes') {
+        return JSON.stringify(15);
+      }
+      if (cmd === 'get_setting' && args.key === 'learning.policy.form_recall_enabled') {
+        return JSON.stringify(true);
+      }
       return null;
     });
 
@@ -41,6 +47,8 @@ describe('settingsStore', () => {
       key: 'phase9.auto_update_enabled',
     });
     expect(mod.useSettingsStore.getState().autoUpdateEnabled).toBe(false);
+    expect(mod.useSettingsStore.getState().dailyLearningBudgetMinutes).toBe(15);
+    expect(mod.useSettingsStore.getState().formRecallEnabled).toBe(true);
     expect(mod.useSettingsStore.getState().loading).toBe(false);
   });
 
@@ -54,6 +62,25 @@ describe('settingsStore', () => {
     expect(invokeMock).toHaveBeenCalledWith('set_setting', {
       key: 'phase9.auto_update_enabled',
       value: JSON.stringify(false),
+    });
+  });
+
+  it('persists daily learning policy values through shared settings keys', async () => {
+    invokeMock.mockResolvedValue(null);
+
+    const mod = await import('../settingsStore');
+    await mod.useSettingsStore.getState().setDailyLearningBudgetMinutes(5);
+    await mod.useSettingsStore.getState().setFormRecallEnabled(true);
+
+    expect(mod.useSettingsStore.getState().dailyLearningBudgetMinutes).toBe(5);
+    expect(mod.useSettingsStore.getState().formRecallEnabled).toBe(true);
+    expect(invokeMock).toHaveBeenCalledWith('set_setting', {
+      key: 'learning.policy.session_minutes',
+      value: JSON.stringify(5),
+    });
+    expect(invokeMock).toHaveBeenCalledWith('set_setting', {
+      key: 'learning.policy.form_recall_enabled',
+      value: JSON.stringify(true),
     });
   });
 

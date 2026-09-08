@@ -54,12 +54,7 @@ export const CLAUDE_BIN: string = resolveClaudeBin();
 
 export type ClaudeModel = 'haiku' | 'sonnet' | 'opus' | (string & {});
 export type PermissionMode =
-  | 'acceptEdits'
-  | 'auto'
-  | 'bypassPermissions'
-  | 'default'
-  | 'dontAsk'
-  | 'plan';
+  'acceptEdits' | 'auto' | 'bypassPermissions' | 'default' | 'dontAsk' | 'plan';
 export type OutputFormat = 'text' | 'json' | 'stream-json';
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 

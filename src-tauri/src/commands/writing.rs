@@ -14,12 +14,13 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 
 use crate::ai;
 use crate::db;
-use crate::db::usage::SURFACE_WRITING_TRAIN;
 use crate::db::writing::{
-    DiffSpan, SynonymSpan, WritingFeedback, WritingInsertInput, SOURCE_KIND_WRITING_SUBMISSION,
+    DiffSpan, SynonymSpan, WritingFeedback, WritingSubmissionStartInput,
+    SOURCE_KIND_WRITING_SUBMISSION,
 };
 
 /// Cap on the known-list size injected into the writing-grade prompt so the
@@ -36,6 +37,10 @@ pub struct SubmitWritingInput {
     pub target_word_id: i64,
     pub raw_text: String,
     pub tiptap_json: String,
+    #[serde(default)]
+    pub operation_id: Option<String>,
+    #[serde(default)]
+    pub attempt_id: Option<String>,
 }
 
 /// Internal mirror of the `writing_grade.v1` JSON schema.
@@ -83,13 +88,101 @@ pub async fn submit_writing(input: SubmitWritingInput) -> Result<WritingFeedback
         .ok_or_else(|| format!("word_id {} not found", input.target_word_id))?;
     let target_lemma = target.1.clone();
 
-    // 2. Build the known-words allowlist for the explanation prompt.
+    // 2. Detect OTHER recent-list lemmas the learner used. We pull a wide
+    //    window so the +1 fires for any practice-queue lemma in the text, not
+    //    only the active sidebar slice.
+    let recent = db::usage::recent_practice_words(90, 200)
+        .await
+        .map_err(|e| format!("recent_practice_words: {e}"))?;
+    let autonomous_text = autonomous_submission_text(&raw_text, &target_lemma);
+    let autonomous_lower = autonomous_text.to_ascii_lowercase();
+    let mut other_word_ids: Vec<i64> = Vec::new();
+    let mut seen_ids: HashSet<i64> = HashSet::new();
+    seen_ids.insert(target.0);
+    for row in &recent {
+        if row.id == target.0 {
+            continue;
+        }
+        if seen_ids.contains(&row.id) {
+            continue;
+        }
+        if !contains_word(&autonomous_lower, &row.lemma) {
+            continue;
+        }
+        other_word_ids.push(row.id);
+        seen_ids.insert(row.id);
+    }
+
+    // 3. Persist the original sentence, deduped usage, an unassessed attempt,
+    //    and a pending operation before calling the AI. If the model fails,
+    //    the user's work is still recoverable and retrying the same operation
+    //    does not duplicate material or usage.
+    debug_assert_eq!(SOURCE_KIND_WRITING_SUBMISSION, "writing_submission");
+    let title = derive_title(&target_lemma, &raw_text);
+    let total_tokens = raw_text.split_whitespace().count() as i64;
+    let unique_tokens: i64 = {
+        let set: HashSet<String> = raw_text
+            .split_whitespace()
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_ascii_lowercase()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        set.len() as i64
+    };
+
+    let mut all_word_ids = vec![target.0];
+    all_word_ids.extend(other_word_ids.iter().copied());
+    all_word_ids.sort_unstable();
+    all_word_ids.dedup();
+    let mut usage_word_ids = Vec::new();
+    if contains_word(&autonomous_lower, &target_lemma) {
+        usage_word_ids.push(target.0);
+    }
+    usage_word_ids.extend(other_word_ids.iter().copied());
+    usage_word_ids.sort_unstable();
+    usage_word_ids.dedup();
+
+    let operation_id = input
+        .operation_id
+        .unwrap_or_else(|| generated_id("writing-op"));
+    let attempt_id = input
+        .attempt_id
+        .unwrap_or_else(|| generated_id("writing-attempt"));
+    let input_fingerprint = fingerprint_parts(&[
+        "writing_feedback",
+        &operation_id,
+        &target.0.to_string(),
+        &raw_text,
+        &input.tiptap_json,
+    ]);
+
+    let started = db::writing::start_writing_submission(&WritingSubmissionStartInput {
+        operation_id: &operation_id,
+        attempt_id: &attempt_id,
+        input_fingerprint: &input_fingerprint,
+        title: &title,
+        raw_text: &raw_text,
+        tiptap_json: &input.tiptap_json,
+        target_word_id: target.0,
+        word_ids: &all_word_ids,
+        usage_word_ids: &usage_word_ids,
+        total_tokens,
+        unique_tokens,
+    })
+    .await
+    .map_err(|e| format!("start_writing_submission: {e}"))?;
+
+    if let Some(feedback) = started.completed_feedback {
+        return Ok(feedback);
+    }
+
+    // 4. Compose + invoke the AI chain outside the DB transaction.
     let known_owned = db::writing::top_known_by_freq(KNOWN_LIST_CAP)
         .await
         .map_err(|e| format!("top_known_by_freq: {e}"))?;
     let known_refs: Vec<&str> = known_owned.iter().map(|s| s.as_str()).collect();
-
-    // 3. Compose + invoke the AI chain.
     let prompt = ai::prompts::writing_grade::build(&target_lemma, &raw_text, &known_refs);
     let schema = ai::prompts::writing_grade::schema();
     let outcome = ai::ai_call(&prompt, Some(&schema))
@@ -110,50 +203,9 @@ pub async fn submit_writing(input: SubmitWritingInput) -> Result<WritingFeedback
         ));
     }
 
-    // 4. Detect OTHER recent-list lemmas the learner used. We pull a wide
-    //    window so the +1 fires for any practice-queue lemma in the text, not
-    //    only the active sidebar slice.
-    let recent = db::usage::recent_practice_words(90, 200)
-        .await
-        .map_err(|e| format!("recent_practice_words: {e}"))?;
-    let raw_lower = raw_text.to_ascii_lowercase();
-    let mut other_word_ids: Vec<i64> = Vec::new();
-    let mut seen_ids: HashSet<i64> = HashSet::new();
-    seen_ids.insert(target.0);
-    for row in &recent {
-        if row.id == target.0 {
-            continue;
-        }
-        if seen_ids.contains(&row.id) {
-            continue;
-        }
-        if !contains_word(&raw_lower, &row.lemma) {
-            continue;
-        }
-        other_word_ids.push(row.id);
-        seen_ids.insert(row.id);
-    }
-
-    // 5. Persist the submission as a material with source_kind=writing_submission.
-    debug_assert_eq!(SOURCE_KIND_WRITING_SUBMISSION, "writing_submission");
-    let title = derive_title(&target_lemma, &raw_text);
-    let total_tokens = raw_text.split_whitespace().count() as i64;
-    let unique_tokens: i64 = {
-        let set: HashSet<String> = raw_text
-            .split_whitespace()
-            .map(|w| {
-                w.trim_matches(|c: char| !c.is_alphanumeric())
-                    .to_ascii_lowercase()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-        set.len() as i64
-    };
-
-    let mut all_word_ids = vec![target.0];
-    all_word_ids.extend(other_word_ids.iter().copied());
-
     let feedback_payload = serde_json::json!({
+        "status": "assessed",
+        "original_text": &raw_text,
         "corrected_text": &resp.corrected_text,
         "diff_spans": &resp.diff_spans,
         "usage_verdict": &resp.usage_verdict,
@@ -162,40 +214,29 @@ pub async fn submit_writing(input: SubmitWritingInput) -> Result<WritingFeedback
         "prompt_version": ai::prompts::writing_grade::VERSION,
     });
 
-    let material_id = db::writing::insert_writing(&WritingInsertInput {
-        title: &title,
-        raw_text: &raw_text,
-        corrected_text: &resp.corrected_text,
-        tiptap_json: &input.tiptap_json,
-        feedback_payload: &feedback_payload,
-        word_ids: &all_word_ids,
-        total_tokens,
-        unique_tokens,
-    })
-    .await
-    .map_err(|e| format!("insert_writing: {e}"))?;
-
-    // 6. Fire +1 for the target. Then +1 for each other recent-list lemma
-    //    detected (already deduped). Failures are surfaced as errors — the
-    //    submission is already persisted; the user can re-submit to retry.
-    let new_usage_count = db::usage::register_word_use(target.0, SURFACE_WRITING_TRAIN)
-        .await
-        .map_err(|e| format!("register target use: {e}"))? as i64;
-    for wid in &other_word_ids {
-        db::usage::register_word_use(*wid, SURFACE_WRITING_TRAIN)
-            .await
-            .map_err(|e| format!("register secondary use: {e}"))?;
-    }
-
-    Ok(WritingFeedback {
-        material_id,
+    let feedback = WritingFeedback {
+        material_id: started.material_id,
         corrected_text: resp.corrected_text,
         diff_spans: resp.diff_spans,
         usage_verdict: resp.usage_verdict,
         usage_explanation: resp.usage_explanation,
         synonym_spans: resp.synonym_spans,
-        new_usage_count,
-    })
+        new_usage_count: started.new_usage_count,
+        operation_id: started.operation_id.clone(),
+        attempt_id: started.attempt_id.clone(),
+        status: "completed".to_string(),
+    };
+
+    db::writing::complete_writing_feedback(
+        &started.operation_id,
+        &input_fingerprint,
+        started.material_id,
+        &started.attempt_id,
+        &feedback,
+        &feedback_payload,
+    )
+    .await
+    .map_err(|e| format!("complete_writing_feedback: {e}"))
 }
 
 /// True when `lemma` appears as a whole-word match in the lower-cased text.
@@ -213,6 +254,18 @@ fn contains_word(lower_text: &str, lemma: &str) -> bool {
     false
 }
 
+fn autonomous_submission_text<'a>(raw_text: &'a str, target_lemma: &str) -> &'a str {
+    let trimmed = raw_text.trim_start();
+    let Some((prefix, rest)) = trimmed.split_once(':') else {
+        return trimmed;
+    };
+    if prefix.trim().eq_ignore_ascii_case(target_lemma.trim()) {
+        rest.trim_start()
+    } else {
+        trimmed
+    }
+}
+
 fn derive_title(target_lemma: &str, raw_text: &str) -> String {
     let snippet = raw_text.split('\n').next().unwrap_or(raw_text).trim();
     let clipped: String = snippet.chars().take(TITLE_MAX_CHARS).collect();
@@ -221,6 +274,22 @@ fn derive_title(target_lemma: &str, raw_text: &str) -> String {
     } else {
         format!("Writing · {target_lemma} — {clipped}")
     }
+}
+
+fn generated_id(prefix: &str) -> String {
+    format!(
+        "{prefix}-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    )
+}
+
+fn fingerprint_parts(parts: &[&str]) -> String {
+    let mut hasher = Sha1::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 // `WritingFeedbackOut` is currently unused but kept for callers that prefer the
@@ -252,6 +321,22 @@ mod tests {
     fn contains_word_rejects_empty_needle() {
         assert!(!contains_word("anything", ""));
         assert!(!contains_word("anything", "   "));
+    }
+
+    #[test]
+    fn autonomous_submission_text_removes_seeded_target_prefix() {
+        let text = autonomous_submission_text("trepidation: I felt nervous.", "trepidation");
+        assert_eq!(text, "I felt nervous.");
+        assert!(!contains_word(&text.to_ascii_lowercase(), "trepidation"));
+    }
+
+    #[test]
+    fn autonomous_submission_text_keeps_real_target_later_in_sentence() {
+        let text = autonomous_submission_text(
+            "trepidation: I felt trepidation before the test.",
+            "trepidation",
+        );
+        assert!(contains_word(&text.to_ascii_lowercase(), "trepidation"));
     }
 
     #[test]

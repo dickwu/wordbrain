@@ -18,6 +18,9 @@ use super::{get_connection, DbResult};
 /// Live FSRS schedule for a word, if it has ever been added to SRS.
 #[derive(Debug, Clone, Serialize)]
 pub struct SrsSnapshot {
+    pub card_kind: String,
+    pub revision: i64,
+    pub enabled: bool,
     pub stability: f64,
     pub difficulty: f64,
     pub scheduled_days: i64,
@@ -25,15 +28,36 @@ pub struct SrsSnapshot {
     pub lapses: i64,
     pub last_review: Option<i64>,
     pub due: i64,
+    pub schedule_epoch: i64,
+    pub legacy_status: Option<String>,
+    pub prompt_json: String,
 }
 
 /// One historical review, newest first in `WordProfile::recent_reviews`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReviewLogEntry {
+    pub card_kind: String,
+    pub schedule_epoch: i64,
+    pub operation_id: Option<String>,
     pub rating: i64,
     pub reviewed_at: i64,
     pub prev_stability: Option<f64>,
     pub new_stability: Option<f64>,
+    pub legacy_status: Option<String>,
+}
+
+/// A concrete practice event. These rows are evidence for the learner, not a
+/// mastery classifier: assistance/reveal state and direction stay visible.
+#[derive(Debug, Clone, Serialize)]
+pub struct PracticeEvidenceEntry {
+    pub card_kind: Option<String>,
+    pub activity: String,
+    pub outcome: String,
+    pub rating: Option<i64>,
+    pub assisted: bool,
+    pub revealed_before_answer: bool,
+    pub occurred_at: i64,
+    pub material_id: Option<i64>,
 }
 
 /// Dictionary lookup trail for the lemma (from `lookup_history`).
@@ -60,8 +84,13 @@ pub struct WordProfile {
     pub marked_known_at: Option<i64>,
     pub user_note: Option<String>,
     pub srs: Option<SrsSnapshot>,
+    /// All active/legacy SRS cards for this word. `srs` is retained as the
+    /// backward-compatible meaning card snapshot for older UI callers.
+    pub srs_cards: Vec<SrsSnapshot>,
     /// Last 10 reviews, newest first.
     pub recent_reviews: Vec<ReviewLogEntry>,
+    /// Last 10 practice attempts, newest first.
+    pub recent_attempts: Vec<PracticeEvidenceEntry>,
     pub lookup: Option<LookupSummary>,
     /// Count of `word_usage_log` events per practice surface.
     pub story_uses: i64,
@@ -72,6 +101,7 @@ pub struct WordProfile {
 }
 
 const RECENT_REVIEWS_LIMIT: i64 = 10;
+const RECENT_ATTEMPTS_LIMIT: i64 = 10;
 
 /// Aggregate the full learning profile for `lemma`. Returns `Ok(None)` when
 /// the lemma has no `words` row yet (never imported, marked, or scheduled).
@@ -108,34 +138,46 @@ pub async fn word_profile_on_conn(
     let user_note = nullable_string(&row, 9)?;
     drop(rows);
 
-    // 2. SRS schedule snapshot.
+    // 2. SRS schedule snapshots by card direction.
     let mut rows = conn
         .query(
-            "SELECT stability, difficulty, scheduled_days, reps, lapses, \
-                    last_review, due \
-               FROM srs_schedule WHERE word_id = ?1",
+            "SELECT card_kind, revision, enabled, stability, difficulty, scheduled_days, reps, lapses, \
+                    last_review, due, schedule_epoch, legacy_status, prompt_json \
+               FROM srs_schedule WHERE word_id = ?1 \
+              ORDER BY CASE card_kind WHEN 'meaning_recall' THEN 0 ELSE 1 END, due ASC",
             turso::params![word_id],
         )
         .await?;
-    let srs = if let Some(row) = rows.next().await? {
-        Some(SrsSnapshot {
-            stability: row.get::<f64>(0)?,
-            difficulty: row.get::<f64>(1)?,
-            scheduled_days: row.get::<i64>(2)?,
-            reps: row.get::<i64>(3)?,
-            lapses: row.get::<i64>(4)?,
-            last_review: nullable_i64(&row, 5)?,
-            due: row.get::<i64>(6)?,
-        })
-    } else {
-        None
-    };
+    let mut srs_cards = Vec::new();
+    while let Some(row) = rows.next().await? {
+        srs_cards.push(SrsSnapshot {
+            card_kind: row.get::<String>(0)?,
+            revision: row.get::<i64>(1)?,
+            enabled: row.get::<i64>(2)? != 0,
+            stability: row.get::<f64>(3)?,
+            difficulty: row.get::<f64>(4)?,
+            scheduled_days: row.get::<i64>(5)?,
+            reps: row.get::<i64>(6)?,
+            lapses: row.get::<i64>(7)?,
+            last_review: nullable_i64(&row, 8)?,
+            due: row.get::<i64>(9)?,
+            schedule_epoch: row.get::<i64>(10)?,
+            legacy_status: nullable_string(&row, 11)?,
+            prompt_json: row.get::<String>(12)?,
+        });
+    }
+    let srs = srs_cards
+        .iter()
+        .find(|card| card.card_kind == "meaning_recall")
+        .or_else(|| srs_cards.first())
+        .cloned();
     drop(rows);
 
     // 3. Recent review log, newest first.
     let mut rows = conn
         .query(
-            "SELECT rating, reviewed_at, prev_stability, new_stability \
+            "SELECT card_kind, schedule_epoch, operation_id, rating, reviewed_at, \
+                    prev_stability, new_stability, legacy_status \
                FROM srs_review_log \
               WHERE word_id = ?1 \
               ORDER BY reviewed_at DESC, id DESC \
@@ -146,12 +188,17 @@ pub async fn word_profile_on_conn(
     let mut recent_reviews = Vec::new();
     while let Some(row) = rows.next().await? {
         recent_reviews.push(ReviewLogEntry {
-            rating: row.get::<i64>(0)?,
-            reviewed_at: row.get::<i64>(1)?,
-            prev_stability: nullable_f64(&row, 2)?,
-            new_stability: nullable_f64(&row, 3)?,
+            card_kind: row.get::<String>(0)?,
+            schedule_epoch: row.get::<i64>(1)?,
+            operation_id: nullable_string(&row, 2)?,
+            rating: row.get::<i64>(3)?,
+            reviewed_at: row.get::<i64>(4)?,
+            prev_stability: nullable_f64(&row, 5)?,
+            new_stability: nullable_f64(&row, 6)?,
+            legacy_status: nullable_string(&row, 7)?,
         });
     }
+    drop(rows);
 
     // 4. Dictionary lookup trail.
     let mut rows = conn
@@ -191,8 +238,36 @@ pub async fn word_profile_on_conn(
             _ => {}
         }
     }
+    drop(rows);
 
-    // 6. Every material containing the word (already newest-first).
+    // 6. Concrete practice evidence, newest first.
+    let mut rows = conn
+        .query(
+            "SELECT card_kind, activity, outcome, rating, assisted, revealed_before_answer, \
+                    occurred_at, material_id \
+               FROM practice_attempts \
+              WHERE word_id = ?1 \
+              ORDER BY occurred_at DESC \
+              LIMIT ?2",
+            turso::params![word_id, RECENT_ATTEMPTS_LIMIT],
+        )
+        .await?;
+    let mut recent_attempts = Vec::new();
+    while let Some(row) = rows.next().await? {
+        recent_attempts.push(PracticeEvidenceEntry {
+            card_kind: nullable_string(&row, 0)?,
+            activity: row.get::<String>(1)?,
+            outcome: row.get::<String>(2)?,
+            rating: nullable_i64(&row, 3)?,
+            assisted: row.get::<i64>(4)? != 0,
+            revealed_before_answer: row.get::<i64>(5)? != 0,
+            occurred_at: row.get::<i64>(6)?,
+            material_id: nullable_i64(&row, 7)?,
+        });
+    }
+    drop(rows);
+
+    // 7. Every material containing the word (already newest-first).
     let materials = materials_for_word_on_conn(conn, &canonical_lemma).await?;
 
     Ok(Some(WordProfile {
@@ -208,7 +283,9 @@ pub async fn word_profile_on_conn(
         marked_known_at,
         user_note,
         srs,
+        srs_cards,
         recent_reviews,
+        recent_attempts,
         lookup,
         story_uses,
         writing_uses,
@@ -303,15 +380,21 @@ mod tests {
         let conn = setup_db().await;
 
         // Encounter: the word arrives via two documents and one AI story.
-        save_material_on_conn(&conn, &material_input("Doc A", "paste", &["serendipity", "walk"]))
-            .await
-            .unwrap();
+        save_material_on_conn(
+            &conn,
+            &material_input("Doc A", "paste", &["serendipity", "walk"]),
+        )
+        .await
+        .unwrap();
         save_material_on_conn(&conn, &material_input("Doc B", "file", &["serendipity"]))
             .await
             .unwrap();
-        save_material_on_conn(&conn, &material_input("Story 1", "ai_story", &["serendipity"]))
-            .await
-            .unwrap();
+        save_material_on_conn(
+            &conn,
+            &material_input("Story 1", "ai_story", &["serendipity"]),
+        )
+        .await
+        .unwrap();
 
         // Learn: two dictionary lookups.
         record_lookup_on_conn(&conn, "serendipity").await.unwrap();
@@ -321,11 +404,19 @@ mod tests {
         let now = crate::db::now_ms();
         add_to_srs_on_conn(&conn, "serendipity", now).await.unwrap();
         let update = SchedulingUpdate {
+            state: 2,
+            learning_steps: 0,
             stability: 2.5,
             difficulty: 5.0,
             elapsed_days: 0,
             scheduled_days: 2,
+            reps: 1,
+            lapses: 0,
+            last_review: Some(now),
             due: now + 2 * 86_400_000,
+            scheduler_version: "ts-fsrs".to_string(),
+            params_json: "{}".to_string(),
+            prompt_json: "{}".to_string(),
         };
         apply_rating_on_conn(&conn, "serendipity", 3, &update, now, 3)
             .await
@@ -340,26 +431,59 @@ mod tests {
         register_word_use_on_conn(&conn, profile.word_id, SURFACE_STORY_REVIEW)
             .await
             .unwrap();
+        conn.execute(
+            "INSERT INTO learning_operations \
+               (operation_id, kind, input_fingerprint, status, created_at, updated_at) \
+             VALUES ('op-profile', 'practice_attempt', 'profile-test', 'completed', ?1, ?1)",
+            turso::params![now],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO practice_attempts \
+               (attempt_id, operation_id, word_id, card_kind, activity, outcome, rating, \
+                assisted, revealed_before_answer, occurred_at) \
+             VALUES ('attempt-profile', 'op-profile', ?1, 'form_recall', 'typed_recall', \
+                     'correct', 3, 0, 0, ?2)",
+            turso::params![profile.word_id, now + 1],
+        )
+        .await
+        .unwrap();
         let profile = word_profile_on_conn(&conn, "serendipity")
             .await
             .unwrap()
             .expect("profile exists");
 
         assert_eq!(profile.lemma, "serendipity");
-        assert_eq!(profile.state, "learning", "add_to_srs flips unknown → learning");
+        assert_eq!(
+            profile.state, "learning",
+            "add_to_srs flips unknown → learning"
+        );
         assert_eq!(profile.usage_count, 1);
         assert_eq!(profile.level, 1);
         assert_eq!(profile.story_uses, 1);
         assert_eq!(profile.writing_uses, 0);
 
         let srs = profile.srs.expect("srs snapshot present");
+        assert_eq!(srs.card_kind, "meaning_recall");
+        assert_eq!(srs.revision, 1);
+        assert_eq!(srs.schedule_epoch, 0);
+        assert_eq!(srs.prompt_json, "{}");
         assert_eq!(srs.reps, 1);
         assert_eq!(srs.lapses, 0);
         assert!((srs.stability - 2.5).abs() < f64::EPSILON);
 
         assert_eq!(profile.recent_reviews.len(), 1);
+        assert_eq!(profile.recent_reviews[0].card_kind, "meaning_recall");
         assert_eq!(profile.recent_reviews[0].rating, 3);
         assert_eq!(profile.recent_reviews[0].new_stability, Some(2.5));
+        assert_eq!(profile.recent_attempts.len(), 1);
+        assert_eq!(
+            profile.recent_attempts[0].card_kind.as_deref(),
+            Some("form_recall")
+        );
+        assert_eq!(profile.recent_attempts[0].assisted, false);
+        assert_eq!(profile.recent_attempts[0].outcome, "correct");
 
         let lookup = profile.lookup.expect("lookup summary present");
         assert_eq!(lookup.lookup_count, 2);

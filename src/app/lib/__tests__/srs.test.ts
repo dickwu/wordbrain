@@ -4,7 +4,7 @@
 // owns the persistence + graduation path.
 
 import { describe, expect, it } from 'vitest';
-import { schedule, RATING_CODE, type PersistedCard } from '../srs';
+import { previewSchedule, schedule, CARD_STATE, RATING_CODE, type PersistedCard } from '../srs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -16,6 +16,8 @@ function emptyCard(): PersistedCard {
     difficulty: 5,
     elapsed_days: 0,
     scheduled_days: 0,
+    state: CARD_STATE.new,
+    learning_steps: 0,
     reps: 0,
     lapses: 0,
     last_review: null,
@@ -45,8 +47,11 @@ describe('srs.schedule', () => {
         difficulty: u.difficulty,
         elapsed_days: u.elapsed_days,
         scheduled_days: u.scheduled_days,
-        reps: card.reps + 1,
-        last_review: now,
+        state: u.state,
+        learning_steps: u.learning_steps,
+        reps: u.reps,
+        lapses: u.lapses,
+        last_review: u.last_review,
         due: u.due,
       };
     }
@@ -74,5 +79,54 @@ describe('srs.schedule', () => {
     expect(Number.isInteger(u.scheduled_days)).toBe(true);
     // Easy should at minimum schedule a day out.
     expect(u.due).toBeGreaterThanOrEqual(t0 + DAY_MS);
+  });
+
+  it('preserves ts-fsrs learning state so three Good ratings are 10m, 2d, 11d', () => {
+    const t0 = 1_700_000_000_000;
+    let card = emptyCard();
+    let now = t0;
+
+    const intervals: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const u = schedule(card, 'good', now);
+      intervals.push(u.due - now);
+      card = { ...card, ...u, due: u.due, last_review: u.last_review };
+      now = u.due;
+    }
+
+    expect(intervals).toEqual([10 * 60 * 1000, 2 * DAY_MS, 11 * DAY_MS]);
+    expect(card.state).toBe(CARD_STATE.review);
+    expect(card.learning_steps).toBe(0);
+    expect(card.reps).toBe(3);
+  });
+
+  it('rebaselines legacy imports as a fresh FSRS card on first review', () => {
+    const t0 = 1_700_000_000_000;
+    const legacy: PersistedCard = {
+      ...emptyCard(),
+      state: CARD_STATE.new,
+      stability: 42,
+      difficulty: 9,
+      reps: 17,
+      lapses: 3,
+      last_review: t0 - 30 * DAY_MS,
+      due: t0 - DAY_MS,
+      revision: 8,
+      schedule_epoch: 2,
+      legacy_status: 'needs_rebaseline',
+    };
+
+    expect(schedule(legacy, 'good', t0)).toEqual(schedule(emptyCard(), 'good', t0));
+  });
+
+  it('previews the same four updates that schedule applies', () => {
+    const t0 = 1_700_000_000_000;
+    const card = emptyCard();
+    const preview = previewSchedule(card, t0);
+
+    expect(preview.again).toEqual(schedule(card, 'again', t0));
+    expect(preview.hard).toEqual(schedule(card, 'hard', t0));
+    expect(preview.good).toEqual(schedule(card, 'good', t0));
+    expect(preview.easy).toEqual(schedule(card, 'easy', t0));
   });
 });

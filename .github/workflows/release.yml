@@ -42,6 +42,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -99,7 +101,7 @@ jobs:
           # installs.
           TAURI_ARGS: ${{ matrix.args }}
           TAURI_BUNDLES: ${{ matrix.bundles }}
-        run: bun run tauri build $TAURI_ARGS --bundles $TAURI_BUNDLES
+        run: bun run tauri build $TAURI_ARGS --bundles $TAURI_BUNDLES -- --locked
 
       - name: Collect bundles
         shell: bash
@@ -131,6 +133,8 @@ jobs:
       REPO_SLUG: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -171,8 +175,6 @@ jobs:
               ("darwin-aarch64",  "*.app.tar.gz.sig"),
               ("darwin-x86_64",   "*.app.tar.gz.sig"),
               ("darwin-universal","*.app.tar.gz.sig"),
-              ("windows-x86_64",  "*.msi.zip.sig"),
-              ("linux-x86_64",    "*.AppImage.tar.gz.sig"),
           ]
           platforms = {}
           for key, sig_glob in pairs:
@@ -201,10 +203,10 @@ jobs:
             WordBrain v${{ steps.version.outputs.version }}
 
             - macOS: `.dmg` + universal `.app.tar.gz` (auto-updater)
-            - Windows: `.msi` + `.msi.zip` (auto-updater)
-            - Linux: `.deb` + `.AppImage` + `.AppImage.tar.gz` (auto-updater)
+            - Windows: `.msi` installer
+            - Linux: `.deb` + `.AppImage` installers
 
-            Auto-update manifest: `latest.json`.
+            macOS auto-update manifest: `latest.json`.
           files: |
             dist-release/*
           fail_on_unmatched_files: true

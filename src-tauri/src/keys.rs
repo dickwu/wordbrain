@@ -4,6 +4,8 @@
 //! while still encrypting secrets at rest. Other targets use
 //! `tauri-plugin-stronghold` with one snapshot at
 //! `<app_data_dir>/wordbrain.stronghold` and one client named `wordbrain-keys`.
+//! In debug builds, `WORDBRAIN_DATA_DIR` also isolates this vault location; on
+//! macOS it namespaces the Keychain service by a stable hash of that debug dir.
 //! Keys never leave the Rust side — the frontend-facing commands write keys or
 //! list configured provider slots, but never return key material. A
 //! `get_api_key` command is intentionally *not* exposed; Rust commands read
@@ -19,11 +21,15 @@
 //! can simply delete the snapshot file.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(
+    not(target_os = "macos"),
+    all(target_os = "macos", debug_assertions),
+    test
+))]
 use sha1::{Digest, Sha1};
 use tauri::{AppHandle, Manager};
 #[cfg(not(target_os = "macos"))]
@@ -53,12 +59,9 @@ pub struct KeyVault {
 
 impl KeyVault {
     pub fn init(app: &AppHandle) -> Result<Self> {
-        let app_dir = app
-            .path()
-            .app_data_dir()
-            .map_err(|e| anyhow!("resolve app data dir: {e}"))?;
+        let app_dir = vault_data_dir(app)?;
         std::fs::create_dir_all(&app_dir).map_err(|e| anyhow!("mkdir app data: {e}"))?;
-        let snapshot_path = app_dir.join("wordbrain.stronghold");
+        let snapshot_path = snapshot_path_for_data_dir(&app_dir);
 
         #[cfg(target_os = "macos")]
         {
@@ -211,6 +214,56 @@ impl KeyVault {
     }
 }
 
+fn vault_data_dir(app: &AppHandle) -> Result<PathBuf> {
+    if let Some(path) = debug_data_dir_override() {
+        return Ok(path);
+    }
+
+    app.path()
+        .app_data_dir()
+        .map_err(|e| anyhow!("resolve app data dir: {e}"))
+}
+
+#[cfg(debug_assertions)]
+fn debug_data_dir_override() -> Option<PathBuf> {
+    std::env::var("WORDBRAIN_DATA_DIR")
+        .ok()
+        .and_then(|path| non_empty_path(&path))
+}
+
+#[cfg(not(debug_assertions))]
+fn debug_data_dir_override() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(debug_assertions)]
+fn non_empty_path(path: &str) -> Option<PathBuf> {
+    if path.trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path))
+    }
+}
+
+fn snapshot_path_for_data_dir(app_dir: &Path) -> PathBuf {
+    app_dir.join("wordbrain.stronghold")
+}
+
+#[cfg(any(
+    not(target_os = "macos"),
+    all(target_os = "macos", debug_assertions),
+    test
+))]
+fn path_hash(path: &Path) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(path.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+}
+
 #[cfg(not(target_os = "macos"))]
 fn persist_key_in_background(inner: Arc<Mutex<Stronghold>>, key: String, value: Option<Vec<u8>>) {
     persist_keys_in_background(inner, vec![(key, value)]);
@@ -257,9 +310,12 @@ fn persist_keys_in_background(
 
 #[cfg(target_os = "macos")]
 mod macos_keychain {
+    use std::path::PathBuf;
     use std::process::Command;
 
     use anyhow::{anyhow, Result};
+
+    use super::{debug_data_dir_override, path_hash};
 
     const KEYCHAIN_ACCOUNT: &str = "wordbrain";
     const KEYCHAIN_SERVICE_PREFIX: &str = "com.lifefarmer.wordbrain.v2";
@@ -338,6 +394,11 @@ mod macos_keychain {
     }
 
     fn service_name(key: &str) -> String {
+        let debug_dir = debug_data_dir_override();
+        service_name_with_debug_dir(key, debug_dir.as_ref())
+    }
+
+    fn service_name_with_debug_dir(key: &str, debug_dir: Option<&PathBuf>) -> String {
         let suffix = key
             .chars()
             .map(|ch| {
@@ -348,7 +409,46 @@ mod macos_keychain {
                 }
             })
             .collect::<String>();
-        format!("{KEYCHAIN_SERVICE_PREFIX}.{suffix}")
+        match debug_dir {
+            Some(path) => format!(
+                "{KEYCHAIN_SERVICE_PREFIX}.debug.{}.{suffix}",
+                path_hash(path.as_path())
+            ),
+            None => format!("{KEYCHAIN_SERVICE_PREFIX}.{suffix}"),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::path::PathBuf;
+
+        use super::service_name_with_debug_dir;
+
+        #[test]
+        fn service_name_keeps_release_namespace_without_debug_dir() {
+            assert_eq!(
+                service_name_with_debug_dir("api_key::dictionary", None),
+                "com.lifefarmer.wordbrain.v2.api_key..dictionary"
+            );
+        }
+
+        #[test]
+        fn service_name_adds_stable_debug_dir_namespace() {
+            let debug_dir = PathBuf::from("/tmp/wordbrain-fixture-a");
+            let same = PathBuf::from("/tmp/wordbrain-fixture-a");
+            let other = PathBuf::from("/tmp/wordbrain-fixture-b");
+            let service = service_name_with_debug_dir("api_key::dictionary", Some(&debug_dir));
+            assert!(service.starts_with("com.lifefarmer.wordbrain.v2.debug."));
+            assert!(service.ends_with(".api_key..dictionary"));
+            assert_eq!(
+                service,
+                service_name_with_debug_dir("api_key::dictionary", Some(&same))
+            );
+            assert_ne!(
+                service,
+                service_name_with_debug_dir("api_key::dictionary", Some(&other))
+            );
+        }
     }
 
     fn is_not_found(output: &std::process::Output) -> bool {
@@ -386,4 +486,38 @@ fn derive_password(snapshot_path: &PathBuf) -> Vec<u8> {
     out.extend_from_slice(&first);
     out.extend_from_slice(&second[..12]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_path_uses_selected_data_dir() {
+        let data_dir = PathBuf::from("/tmp/wordbrain-fixture");
+        assert_eq!(
+            snapshot_path_for_data_dir(&data_dir),
+            PathBuf::from("/tmp/wordbrain-fixture/wordbrain.stronghold")
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_data_dir_override_rejects_blank_paths() {
+        assert_eq!(non_empty_path("   "), None);
+        assert_eq!(
+            non_empty_path("/tmp/wordbrain-fixture"),
+            Some(PathBuf::from("/tmp/wordbrain-fixture"))
+        );
+    }
+
+    #[test]
+    fn path_hash_is_stable_and_path_specific() {
+        let one = path_hash(Path::new("/tmp/wordbrain-a"));
+        let same = path_hash(Path::new("/tmp/wordbrain-a"));
+        let other = path_hash(Path::new("/tmp/wordbrain-b"));
+        assert_eq!(one, same);
+        assert_ne!(one, other);
+        assert_eq!(one.len(), 16);
+    }
 }

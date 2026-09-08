@@ -1,15 +1,12 @@
 # WordBrain
 
-Local-first English vocabulary builder. Paste, drop, or import reading material and watch every
-word colour itself **known / learning / unknown** against your personal vocabulary. Click an unknown
-word for a Chinese gloss, mark it as learned, or send it to an FSRS review queue. Every exposure is
-logged in a bipartite word ↔ material graph so you can jump from a word to every document that uses
-it, get recommended the next doc that hits the Krashen **i+1** sweet spot (≈2–5 % unknown), and watch
-your vocabulary densify over time in a cytoscape word-network.
+Local-first English vocabulary builder. Read imported material, choose the meaning you want to
+learn, and practice it in short daily sessions. Words remain **known / learning / unknown** by
+your explicit choice; reading exposure and practice counts are shown as evidence, not mastery.
 
-Built with **Tauri v2** + **Next.js 16** + **React 19** + **Tiptap 3** + **Turso SQLite** +
-**ts-fsrs**. Everything runs locally — no cloud account, no telemetry, your SQLite file never leaves
-the machine unless you export it yourself.
+Built with **Tauri v2**, **Next.js 16**, **React 19**, **Tiptap 3**, **Turso SQLite**, and
+**ts-fsrs**. Vocabulary and practice history stay on your machine. Dictionary lookups use your
+configured server. Optional AI activities run the local Claude CLI, with Codex CLI as fallback.
 
 ## Install
 
@@ -41,8 +38,8 @@ Pick your platform from the
 - **Windows**: `.msi` installer (x86_64)
 - **Linux**: `.deb` package or portable `.AppImage` (x86_64)
 
-Every release also ships a signed updater manifest (`latest.json`) so in-app auto-updates work end
-to end after the first install.
+macOS releases include signed updater artifacts and `latest.json` for in-app updates. Windows
+and Linux releases provide standalone installers.
 
 ### Build from source
 
@@ -60,61 +57,60 @@ See [Development](#development) for the full loop.
 
 ## Features
 
-- **Known-word highlighting** — a custom Tiptap extension paints every token against an in-memory
-  `Set<string>` of known lemmas. Pasting a 10 KB article highlights in well under 500 ms.
-- **Private Dictionary API** — word lookup and SRS reveal use your configured dictionary API
-  server. The server URL is stored in settings, while the API key is encrypted via
-  `tauri-plugin-stronghold` and never leaves Rust.
-
-- **Material library + Krashen i+1 recommender** — every document you import is scored by its
-  ratio of unknown lemmas; the library surfaces your next best doc within the 2–5 % sweet spot.
-- **FSRS spaced-repetition queue** — mark a word as "review-me" and it enters a `ts-fsrs` schedule
-  with due dates, lapse counts, and per-word stability tracking. A due-count badge in the sidebar
-  shows how many cards are up today.
-- **Word-network graph** — Phase 6 ships a cytoscape-fcose graph clustering your vocabulary by
-  shared documents. Click any word to drill down into its neighbours or jump back to source material.
-- **EPUB + .srt ingestion** — drop an EPUB and WordBrain splits it into per-chapter child
-  materials; drop a subtitle file and each caption line becomes indexable text. Paste / `.md` /
-  `.txt` also supported.
-- **Words manager** — a dedicated virtualised table lists every known lemma with source, frequency
-  rank, exposure count, and user notes. Bulk unmark, set state, or add notes per word.
-- **Offline-first SQLite** — a single `wordbrain.db` file holds every lemma, document, exposure
-  edge, and FSRS schedule. Bundle id `com.lifefarmer.wordbrain`.
-- **Auto-updates** — the status bar shows the current version and silently checks GitHub every
-  30 minutes. Toggle this off in Settings → General if you prefer manual checks.
-
-## Screenshots
-
-Capture-in-progress — populate `docs/screenshots/` and reference the files here. The currently
-planned set is the reader with highlighting, the word-network graph, and the FSRS review screen.
+- **Reading and capture** — known, learning, and unknown words have distinct highlighting.
+  Dictionary lookup lets you save a focus meaning and accepted answers for offline review.
+- **Daily practice** — choose a 5, 10, or 15 minute budget. Due cards, older weak words, and a
+  shared daily allowance for new cards feed a resumable plan. Form recall is optional.
+- **FSRS reviews** — meaning and form directions keep independent schedules. Rating previews
+  come from the same scheduler used for submission. Skips and assisted answers do not count as
+  independent recall successes.
+- **Story and writing practice** — try story blanks before requesting choices. Writing drafts
+  and submitted originals are retained when AI feedback fails, so you can retry later.
+- **Words and evidence** — filter all three vocabulary states, edit notes, and inspect review
+  history, source material, and practice evidence for each word.
+- **Material library** — import EPUB chapters, subtitles, Markdown, or plain text. Partial EPUB
+  failures identify the chapters that were saved. Reading recommendations use the proportion
+  of unknown words; the word network shows co-occurrence in saved material.
+- **Private Dictionary API** — server settings stay local; its API key is kept in the
+  macOS Keychain or encrypted Stronghold vault and used by Rust, never passed to the renderer.
+- **macOS auto-updates** — optional background checks and manual checks are available in the app.
 
 ## Data storage
 
-A single SQLite file per platform (plus the encrypted Stronghold vault for API keys):
+Version 0.4 uses `wordbrain-v2.db` in the application data directory, with dictionary API keys
+kept separately in the macOS Keychain or encrypted Stronghold vault:
 
-- macOS: `~/Library/Application Support/com.lifefarmer.wordbrain/wordbrain.db`
-- Windows: `%APPDATA%\com.lifefarmer.wordbrain\wordbrain.db`
-- Linux: `~/.local/share/com.lifefarmer.wordbrain/wordbrain.db`
+- macOS: `~/Library/Application Support/com.lifefarmer.wordbrain/wordbrain-v2.db`
+- Windows: `%APPDATA%\com.lifefarmer.wordbrain\wordbrain-v2.db`
+- Linux: `~/.local/share/com.lifefarmer.wordbrain/wordbrain-v2.db`
 
-Everything lives in that single file, except encrypted API secrets in the Stronghold vault. Back it
-up or `scp` it between machines. WordBrain never phones home beyond the dictionary API server you
-configure.
+On upgrade, WordBrain migrates the existing `wordbrain.db` through a staging database and retains
+the original file. Previously reviewed cards need a fresh review to establish their missing
+scheduler state; their old due dates and history remain available. Do not replace the new database
+with the old file after practicing in the upgraded app: the files can contain different histories.
+Close WordBrain before copying the data directory for a backup.
+
+If an externally modified legacy database uses rollback-journal mode, the upgrade stops without
+changing it. Open and close it with the previous WordBrain release, then retry the upgrade.
+
+See [the memory redesign](docs/wordbrain-memory-redesign.md) and
+[acceptance specification](docs/wordbrain-memory-test-spec.md) for the data and review contracts.
 
 ## Tech stack
 
-| Layer         | Choice                                                             |
-| ------------- | ------------------------------------------------------------------ |
-| Desktop shell | Tauri v2 (Rust)                                                    |
-| Frontend      | Next.js 16 (static export), React 19, Ant Design 6, Tailwind CSS 4 |
-| Editor        | Tiptap 3 + a custom ProseMirror decoration extension               |
-| State         | Zustand (sync) + TanStack React Query (async IPC)                  |
-| Database      | Turso SQLite (Rust-native, embedded)                               |
-| Tokenizer     | `wink-lemmatizer` (runs in the renderer, no IPC round-trip)        |
-| Dictionary    | Private Dictionary API                                             |
-| Spaced rep    | `ts-fsrs`                                                          |
-| Graph         | cytoscape + `react-cytoscapejs` + `cytoscape-fcose`                |
-| Secrets       | `tauri-plugin-stronghold`                                          |
-| Auto-update   | `tauri-plugin-updater` (signed `latest.json` from GitHub Releases) |
+| Layer         | Choice                                                               |
+| ------------- | -------------------------------------------------------------------- |
+| Desktop shell | Tauri v2 (Rust)                                                      |
+| Frontend      | Next.js 16 (static export), React 19, Ant Design 6, Tailwind CSS 4   |
+| Editor        | Tiptap 3 + a custom ProseMirror decoration extension                 |
+| State         | Zustand (sync) + TanStack React Query (async IPC)                    |
+| Database      | Turso SQLite (Rust-native, embedded)                                 |
+| Tokenizer     | `wink-lemmatizer` (runs in the renderer, no IPC round-trip)          |
+| Dictionary    | Private Dictionary API                                               |
+| Spaced rep    | `ts-fsrs`                                                            |
+| Graph         | cytoscape + `react-cytoscapejs` + `cytoscape-fcose`                  |
+| Secrets       | macOS Keychain / `tauri-plugin-stronghold`                           |
+| Auto-update   | `tauri-plugin-updater` (signed update archives from GitHub Releases) |
 
 ## Development
 
@@ -146,13 +142,13 @@ Conventions enforced in [`CLAUDE.md`](CLAUDE.md) / [`AGENTS.md`](AGENTS.md):
 ## Releasing
 
 ```bash
-scripts/publish.sh 0.1.1 --ci    # bump version, tag, push; GitHub Actions builds + releases
+scripts/publish.sh <next-version> --ci    # bump version, tag, push; GitHub Actions builds + releases
 ```
 
 The `--ci` path is the normal one — it bumps `package.json`, `src-tauri/tauri.conf.json`, and
 `src-tauri/Cargo.toml`, commits, tags, and pushes. GitHub Actions
-([`release.yml`](.github/workflows/release.yml)) then builds signed artifacts for all three
-platforms, generates `latest.json` for the updater, and creates a GitHub release. A second workflow
+([`release.yml`](.github/workflows/release.yml)) then builds release bundles for all three
+platforms, signs updater archives, generates `latest.json` for the macOS updater, and creates a GitHub release. A second workflow
 ([`homebrew.yml`](.github/workflows/homebrew.yml)) downloads the macOS DMG, computes its SHA-256,
 and writes an updated cask to the [`dickwu/homebrew-tap`](https://github.com/dickwu/homebrew-tap)
 tap repo so `brew upgrade wordbrain` lands the new version.

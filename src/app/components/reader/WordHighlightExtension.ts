@@ -7,14 +7,18 @@ import { tokenize } from '@/app/lib/tokenizer';
 export interface WordHighlightClickPayload {
   lemma: string;
   surface: string;
+  state: WordHighlightState;
   from: number;
   to: number;
   /** Client-space coordinates of the clicked span, useful for popover anchors. */
   rect: { x: number; y: number; width: number; height: number };
 }
 
+export type WordHighlightState = 'known' | 'learning' | 'unknown';
+
 export interface WordHighlightOptions {
-  isKnown: (lemma: string, surface: string) => boolean;
+  getState?: (lemma: string, surface: string) => WordHighlightState;
+  isKnown?: (lemma: string, surface: string) => boolean;
   onClickUnknown?: (payload: WordHighlightClickPayload) => void;
 }
 
@@ -25,22 +29,28 @@ export const WORD_HIGHLIGHT_REBUILD = 'rebuild';
 
 function buildDecorations(
   doc: ProseMirrorNode,
-  isKnown: (lemma: string, surface: string) => boolean
+  getState: (lemma: string, surface: string) => WordHighlightState
 ): DecorationSet {
   const decorations: Decoration[] = [];
   doc.descendants((node, pos) => {
     if (!node.isText || !node.text) return;
     const tokens = tokenize(node.text);
     for (const t of tokens) {
-      if (isKnown(t.lemma, t.surface)) continue; // paint only unknowns for perf
+      const state = getState(t.lemma, t.surface);
+      if (state === 'known') continue;
       const from = pos + t.start;
       const to = pos + t.end;
       decorations.push(
         Decoration.inline(
           from,
           to,
-          { class: 'wb-word wb-word--unknown', 'data-lemma': t.lemma, 'data-surface': t.surface },
-          { lemma: t.lemma, surface: t.surface }
+          {
+            class: `wb-word wb-word--${state}`,
+            'data-lemma': t.lemma,
+            'data-surface': t.surface,
+            'data-state': state,
+          },
+          { lemma: t.lemma, surface: t.surface, state }
         )
       );
     }
@@ -53,24 +63,29 @@ export const WordHighlightExtension = Extension.create<WordHighlightOptions>({
 
   addOptions() {
     return {
-      isKnown: () => false,
+      getState: undefined,
+      isKnown: undefined,
       onClickUnknown: undefined,
     };
   },
 
   addProseMirrorPlugins() {
     const options = this.options;
+    const getState = (lemma: string, surface: string): WordHighlightState => {
+      if (options.getState) return options.getState(lemma, surface);
+      return options.isKnown?.(lemma, surface) ? 'known' : 'unknown';
+    };
 
     return [
       new Plugin<DecorationSet>({
         key: wordHighlightPluginKey,
         state: {
           init(_, { doc }) {
-            return buildDecorations(doc, options.isKnown);
+            return buildDecorations(doc, getState);
           },
           apply(tr, old) {
             if (tr.docChanged || tr.getMeta(wordHighlightPluginKey) === WORD_HIGHLIGHT_REBUILD) {
-              return buildDecorations(tr.doc, options.isKnown);
+              return buildDecorations(tr.doc, getState);
             }
             return old.map(tr.mapping, tr.doc);
           },
@@ -81,9 +96,10 @@ export const WordHighlightExtension = Extension.create<WordHighlightOptions>({
           },
           handleClick(view, _pos, event) {
             const target = event.target as HTMLElement | null;
-            if (!target || !target.classList.contains('wb-word--unknown')) return false;
+            if (!target || !target.classList.contains('wb-word')) return false;
             const lemma = target.getAttribute('data-lemma');
             const surface = target.getAttribute('data-surface');
+            const state = target.getAttribute('data-state') as WordHighlightState | null;
             if (!lemma || !surface) return false;
             if (!options.onClickUnknown) return false;
             const rect = target.getBoundingClientRect();
@@ -91,6 +107,7 @@ export const WordHighlightExtension = Extension.create<WordHighlightOptions>({
             options.onClickUnknown({
               lemma,
               surface,
+              state: state === 'learning' ? 'learning' : 'unknown',
               from: posAtDom,
               to: posAtDom + surface.length,
               rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },

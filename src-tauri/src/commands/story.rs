@@ -14,11 +14,14 @@
 //! SQLite cannot ALTER a CHECK constraint without rebuilding the table.
 
 use serde::Deserialize;
+use sha1::{Digest, Sha1};
 
 use crate::ai;
 use crate::db;
+use crate::db::now_ms;
 use crate::db::story::{
-    ClozeBlank, StoryHistoryItem, StoryInsertInput, StoryMaterial, SOURCE_KIND_AI_STORY,
+    ClozeBlank, StoryAnswerInput, StoryAnswerOutcome, StoryGenerationStart, StoryHistoryItem,
+    StoryInsertInput, StoryMaterial, SOURCE_KIND_AI_STORY,
 };
 
 /// Internal helper: parse the AI's JSON response into a typed shape.
@@ -115,8 +118,39 @@ fn placeholderize(story_text: &str) -> String {
 }
 
 #[tauri::command]
-pub async fn generate_story(word_ids: Vec<i64>) -> Result<StoryMaterial, String> {
-    let composed = compose_story(&word_ids).await?;
+pub async fn generate_story(
+    word_ids: Vec<i64>,
+    operation_id: Option<String>,
+) -> Result<StoryMaterial, String> {
+    let mut normalized_word_ids = word_ids;
+    normalized_word_ids.sort_unstable();
+    normalized_word_ids.dedup();
+    let operation_id = operation_id.unwrap_or_else(|| generated_id("story-generation"));
+    let input_fingerprint = fingerprint_parts(&[
+        "story_generation",
+        &operation_id,
+        &normalized_word_ids
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    ]);
+
+    match db::story::begin_story_generation(&operation_id, &input_fingerprint)
+        .await
+        .map_err(|e| format!("begin_story_generation: {e}"))?
+    {
+        StoryGenerationStart::Completed(story) => return Ok(story),
+        StoryGenerationStart::Run(_) => {}
+    }
+
+    let composed = match compose_story(&normalized_word_ids).await {
+        Ok(composed) => composed,
+        Err(err) => {
+            let _ = db::story::fail_story_generation(&operation_id, &input_fingerprint, &err).await;
+            return Err(err);
+        }
+    };
     let input = StoryInsertInput {
         title: &composed.title,
         story_text_placeholders: &composed.story_text_placeholders,
@@ -129,9 +163,9 @@ pub async fn generate_story(word_ids: Vec<i64>) -> Result<StoryMaterial, String>
         blanks: &composed.blanks,
     };
     debug_assert_eq!(SOURCE_KIND_AI_STORY, "ai_story");
-    db::story::insert_story(&input)
+    db::story::complete_story_generation(&operation_id, &input_fingerprint, &input)
         .await
-        .map_err(|e| format!("insert_story: {e}"))
+        .map_err(|e| format!("complete_story_generation: {e}"))
 }
 
 #[tauri::command]
@@ -290,13 +324,9 @@ async fn compose_story(word_ids: &[i64]) -> Result<ComposedStory, String> {
         set.len() as i64
     };
 
-    // 6. Persist + return. Title uses the first lemma + a count for at-a-glance
-    //    Library scanning. `source_kind` is hardcoded to the validated constant.
-    let title = format!(
-        "AI Story · {} +{}",
-        lemmas[0],
-        lemmas.len().saturating_sub(1)
-    );
+    // 6. Persist + return. Keep the title neutral so Story history and Library
+    //    links do not reveal a cloze target before the learner answers.
+    let title = format!("AI Story · {}", crate::db::now_ms());
     Ok(ComposedStory {
         title,
         story_text_placeholders: placeholder_text,
@@ -356,6 +386,101 @@ pub async fn generate_mcq_explanation(
     let resp: AiExplanationResponse =
         serde_json::from_value(parsed).map_err(|e| format!("explanation parse: {e}"))?;
     Ok(resp.explanation)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SubmitStoryAnswerInput {
+    pub operation_id: String,
+    pub attempt_id: String,
+    pub material_id: i64,
+    pub word_id: i64,
+    pub blank_index: i64,
+    pub picked: String,
+    pub correct: bool,
+    #[serde(default)]
+    pub assisted: bool,
+    #[serde(default)]
+    pub revealed_before_answer: bool,
+    #[serde(default)]
+    pub explanation: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+}
+
+#[tauri::command]
+pub async fn submit_story_answer(
+    input: SubmitStoryAnswerInput,
+) -> Result<StoryAnswerOutcome, String> {
+    let picked = input.picked.trim().to_string();
+    if picked.is_empty() {
+        return Err("picked must not be empty".to_string());
+    }
+    let explanation = input.explanation.as_deref().map(str::trim);
+    let input_fingerprint = fingerprint_parts(&[
+        "story_answer",
+        &input.operation_id,
+        &input.material_id.to_string(),
+        &input.word_id.to_string(),
+        &input.blank_index.to_string(),
+        &picked,
+        if input.correct {
+            "correct"
+        } else {
+            "incorrect"
+        },
+        if input.assisted { "assisted" } else { "free" },
+        explanation.unwrap_or(""),
+    ]);
+    db::story::record_story_answer(&StoryAnswerInput {
+        operation_id: &input.operation_id,
+        attempt_id: &input.attempt_id,
+        input_fingerprint: &input_fingerprint,
+        material_id: input.material_id,
+        word_id: input.word_id,
+        blank_index: input.blank_index,
+        picked: &picked,
+        correct: input.correct,
+        assisted: input.assisted,
+        revealed_before_answer: input.revealed_before_answer,
+        explanation,
+        duration_ms: input.duration_ms,
+    })
+    .await
+    .map_err(|e| format!("record_story_answer: {e}"))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveStoryExplanationInput {
+    pub attempt_id: String,
+    pub explanation: String,
+}
+
+#[tauri::command]
+pub async fn save_story_explanation(input: SaveStoryExplanationInput) -> Result<bool, String> {
+    let attempt_id = input.attempt_id.trim().to_string();
+    let explanation = input.explanation.trim().to_string();
+    if attempt_id.is_empty() {
+        return Err("attempt_id must not be empty".to_string());
+    }
+    if explanation.is_empty() {
+        return Err("explanation must not be empty".to_string());
+    }
+    db::story::save_story_explanation(&attempt_id, &explanation)
+        .await
+        .map_err(|e| format!("save_story_explanation: {e}"))
+}
+
+fn generated_id(prefix: &str) -> String {
+    format!("{prefix}-{}", now_ms())
+}
+
+fn fingerprint_parts(parts: &[&str]) -> String {
+    let mut hasher = Sha1::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ import { Space } from 'antd';
 import { AiPanel } from '@/app/components/settings/AiPanel';
 import { DictionaryApiSettingsPanel } from '@/app/components/settings/DictionaryApiSettingsPanel';
 import { GeneralSettingsPanel } from '@/app/components/settings/GeneralSettingsPanel';
+import { LearningPolicySettingsPanel } from '@/app/components/settings/LearningPolicySettingsPanel';
 
 /**
  * Settings — editorial header on top, then the existing AntD panels stacked.
@@ -27,6 +28,7 @@ export function SettingsView() {
 
       <Space orientation="vertical" style={{ width: '100%' }} size={14}>
         <GeneralSettingsPanel />
+        <LearningPolicySettingsPanel />
         <DictionaryApiSettingsPanel />
         <AiPanel />
       </Space>

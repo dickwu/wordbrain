@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   App as AntApp,
@@ -61,7 +61,36 @@ interface WordLookupModalProps {
   onClose: () => void;
   onOpenSettings?: () => void;
   onShowLinked?: (lemma: string) => void;
+  onAddToLearning?: (
+    input: LearningCaptureInput
+  ) => LearningCaptureOutcome | void | Promise<LearningCaptureOutcome | void>;
 }
+
+export interface LearningCaptureOutcome {
+  already_scheduled?: boolean;
+}
+
+export interface LearningCaptureInput {
+  lemma: string;
+  surface: string;
+  focus_sense: string;
+  accepted_answers: string[];
+  dictionary_slug: string | null;
+  dictionary_name: string | null;
+  entry_headword: string | null;
+  prompt_snapshot: {
+    query: string;
+    html: string | null;
+    text: string | null;
+  };
+}
+
+export const LearningCaptureContext = createContext<
+  | ((
+      input: LearningCaptureInput
+    ) => LearningCaptureOutcome | void | Promise<LearningCaptureOutcome | void>)
+  | null
+>(null);
 
 interface LookupSnapshot {
   query: string;
@@ -78,8 +107,11 @@ export function WordLookupModal({
   onClose,
   onOpenSettings,
   onShowLinked,
+  onAddToLearning,
 }: WordLookupModalProps) {
   const { message } = AntApp.useApp();
+  const contextualAddToLearning = useContext(LearningCaptureContext);
+  const addToLearning = onAddToLearning ?? contextualAddToLearning;
   const [query, setQuery] = useState(initialQuery);
   const [selectedDictionarySlug, setSelectedDictionarySlug] = useState<string | null>(null);
   const [dictionaries, setDictionaries] = useState<RemoteDictionary[]>([]);
@@ -89,6 +121,9 @@ export function WordLookupModal({
   const [loading, setLoading] = useState(false);
   const [loadingDictionaries, setLoadingDictionaries] = useState(false);
   const [addingToSrs, setAddingToSrs] = useState(false);
+  const [focusSense, setFocusSense] = useState('');
+  const [acceptedAnswers, setAcceptedAnswers] = useState('');
+  const [learningNotice, setLearningNotice] = useState<string | null>(null);
   const [srsStatus, setSrsStatus] = useState<{ lemma: string; inSrs: boolean } | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const ranAutoRef = useRef(false);
@@ -262,7 +297,41 @@ export function WordLookupModal({
     if (!actionLemma) return;
     setAddingToSrs(true);
     try {
-      if (!isTauri()) {
+      if (addToLearning) {
+        const focus = focusSense.trim();
+        if (!focus) {
+          message.warning('Choose the focus sense before adding this word.');
+          return;
+        }
+        setLearningNotice(null);
+        const outcome = await addToLearning({
+          lemma: actionLemma,
+          surface: surfaceLabel || actionLemma,
+          focus_sense: focus,
+          accepted_answers: acceptedAnswers
+            .split(',')
+            .map((item) => item.trim())
+            .filter(Boolean),
+          dictionary_slug: selectedDictionarySlug,
+          dictionary_name: activeEntry?.dictionary_name ?? null,
+          entry_headword: activeEntry?.headword ?? null,
+          prompt_snapshot: {
+            query: result?.query ?? actionLemma,
+            html: activeEntry?.definition_page_html ?? activeEntry?.definition_html ?? null,
+            text: activeEntry?.definition_text ?? null,
+          },
+        });
+        if (outcome?.already_scheduled) {
+          const notice = `"${actionLemma}" is already in learning; keeping the existing focus.`;
+          message.info(notice);
+          setLearningNotice(notice);
+        } else {
+          const notice = `Added "${actionLemma}" to learning.`;
+          message.success(notice);
+          setLearningNotice(notice);
+        }
+        setSrsStatus({ lemma: actionLemma, inSrs: true });
+      } else if (!isTauri()) {
         message.info(`[dev] would schedule "${actionLemma}" for SRS`);
       } else {
         const out = await addToSrs(actionLemma);
@@ -394,7 +463,7 @@ export function WordLookupModal({
               disabled={!actionLemma}
               onClick={handleAddToSrs}
             >
-              Add to SRS
+              {addToLearning ? 'Add to Learning' : 'Add to SRS'}
             </Button>
           )}
           {onShowLinked && (
@@ -403,6 +472,35 @@ export function WordLookupModal({
             </Button>
           )}
         </Space>
+
+        {showAddToSrs && addToLearning && (
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(min(260px, 100%), 1fr))',
+              gap: 8,
+            }}
+          >
+            <Input
+              value={focusSense}
+              onChange={(event) => setFocusSense(event.target.value)}
+              placeholder="Focus sense, e.g. short-lived"
+              aria-label="Focus sense"
+            />
+            <Input
+              value={acceptedAnswers}
+              onChange={(event) => setAcceptedAnswers(event.target.value)}
+              placeholder="Accepted answers, comma-separated"
+              aria-label="Accepted answers"
+            />
+          </div>
+        )}
+
+        {learningNotice && (
+          <Text type="secondary" aria-live="polite">
+            {learningNotice}
+          </Text>
+        )}
 
         <DictionaryApiPane
           loadingDictionaries={loadingDictionaries}

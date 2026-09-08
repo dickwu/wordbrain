@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App as AntApp, ConfigProvider } from 'antd';
+import type { SubmitWritingInput } from '@/app/lib/ipc';
 
 const invokeMock = vi.fn();
 vi.mock('@tauri-apps/api/core', () => ({
@@ -46,6 +47,7 @@ beforeEach(() => {
 
 afterEach(() => {
   delete (window as unknown as { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__;
+  window.localStorage.clear();
   vi.resetModules();
 });
 
@@ -61,7 +63,7 @@ async function renderWriting() {
 }
 
 describe('WritingView', () => {
-  it('lists recent practice words from the IPC and shows level chips', async () => {
+  it('lists practice words from the IPC and shows practice evidence counts', async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'recent_practice_words') {
         return [
@@ -94,13 +96,17 @@ describe('WritingView', () => {
       expect(screen.getAllByText('trepidation').length).toBeGreaterThan(0);
     });
     expect(screen.getAllByText('brilliant').length).toBeGreaterThan(0);
-    // Both level chips render.
-    expect(screen.getByText('lvl 0')).toBeDefined();
-    expect(screen.getByText('lvl 1')).toBeDefined();
+    expect(screen.getByText('Practice queue (2)')).toBeDefined();
+    expect(screen.getAllByText('0 practice events').length).toBeGreaterThan(0);
+    expect(screen.getByText('1 practice event')).toBeDefined();
+    expect(screen.queryByText(/lvl|level/i)).toBeNull();
   });
 
   it('submit_writing fires +1 path and renders the verdict + accept buttons', async () => {
     const feedback = {
+      operation_id: 'writing-op-existing',
+      attempt_id: 'writing-attempt-existing',
+      status: 'completed',
       material_id: 7,
       corrected_text: 'trepidation: I felt great trepidation before the test.',
       diff_spans: [
@@ -126,10 +132,12 @@ describe('WritingView', () => {
         ];
       }
       if (cmd === 'submit_writing') {
-        const input = (args ?? {})['input'] as { target_word_id: number; raw_text: string };
+        const input = (args ?? {})['input'] as SubmitWritingInput;
         expect(input.target_word_id).toBe(11);
         expect(input.raw_text.toLowerCase()).toContain('trepidation');
-        return feedback;
+        expect(input.operation_id).toMatch(/^writing-op-/);
+        expect(input.attempt_id).toMatch(/^writing-attempt-/);
+        return { ...feedback, operation_id: input.operation_id, attempt_id: input.attempt_id };
       }
       throw new Error(`unexpected cmd ${cmd}`);
     });
@@ -155,5 +163,145 @@ describe('WritingView', () => {
       expect(screen.getByText(/Correct usage/i)).toBeDefined();
       expect(screen.getByText(/Accept rewrite/i)).toBeDefined();
     });
+  });
+
+  it('keeps the durable usage count after retry feedback returns a stale zero', async () => {
+    let submitCount = 0;
+    let recentCount = 0;
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'recent_practice_words') {
+        recentCount += 1;
+        return [
+          {
+            id: 31,
+            lemma: 'meticulous',
+            usageCount: recentCount === 1 ? 0 : 1,
+            level: recentCount === 1 ? 0 : 1,
+            firstSeenAt: 0,
+            state: 'learning',
+          },
+        ];
+      }
+      if (cmd === 'submit_writing') {
+        submitCount += 1;
+        const input = (args ?? {})['input'] as {
+          operation_id: string;
+          attempt_id: string;
+          raw_text: string;
+          tiptap_json: string;
+        };
+        expect(input.raw_text).toContain('meticulous');
+        if (submitCount === 1) {
+          throw new Error('AI runner unavailable after saving usage');
+        }
+        return {
+          operation_id: input.operation_id,
+          attempt_id: input.attempt_id,
+          status: 'completed',
+          material_id: 91,
+          corrected_text: input.raw_text,
+          diff_spans: [],
+          usage_verdict: 'correct',
+          usage_explanation: '',
+          synonym_spans: [],
+          new_usage_count: 0,
+        };
+      }
+      throw new Error(`unexpected cmd ${cmd}`);
+    });
+
+    const firstRender = await renderWriting();
+    await waitFor(() => {
+      const editor = document.querySelector('.ProseMirror');
+      expect(editor?.textContent ?? '').toContain('meticulous');
+    });
+
+    fireEvent.click(screen.getByText(/Submit for grading/i));
+    await waitFor(() => expect(screen.getByText(/Saved awaiting feedback/i)).toBeDefined());
+    firstRender.unmount();
+
+    await renderWriting();
+    await waitFor(() => expect(screen.getAllByText('1 practice event').length).toBeGreaterThan(0));
+
+    const retryButton = await screen.findByRole('button', { name: /Retry feedback/i });
+    await waitFor(() => expect(retryButton.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(retryButton);
+
+    await waitFor(() => expect(screen.getByText(/Correct usage/i)).toBeDefined());
+    expect(invokeMock.mock.calls.filter((c) => c[0] === 'submit_writing')).toHaveLength(2);
+    expect(screen.getAllByText('1 practice event').length).toBeGreaterThan(0);
+    expect(screen.queryByText('0 practice events')).toBeNull();
+  });
+
+  it('saves pending feedback state and retries with the same operation and attempt IDs', async () => {
+    let submitCount = 0;
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'recent_practice_words') {
+        return [
+          {
+            id: 21,
+            lemma: 'resolute',
+            usageCount: 3,
+            level: 3,
+            firstSeenAt: 0,
+            state: 'learning',
+          },
+        ];
+      }
+      if (cmd === 'submit_writing') {
+        submitCount += 1;
+        const input = (args ?? {})['input'] as {
+          operation_id: string;
+          attempt_id: string;
+          raw_text: string;
+          tiptap_json: string;
+        };
+        expect(input.operation_id).toMatch(/^writing-op-/);
+        expect(input.attempt_id).toMatch(/^writing-attempt-/);
+        expect(input.raw_text).toContain('resolute');
+        if (submitCount === 1) {
+          throw new Error('AI runner unavailable');
+        }
+        return {
+          operation_id: input.operation_id,
+          attempt_id: input.attempt_id,
+          status: 'completed',
+          material_id: 70,
+          corrected_text: input.raw_text,
+          diff_spans: [],
+          usage_verdict: 'correct',
+          usage_explanation: '',
+          synonym_spans: [],
+          new_usage_count: 4,
+        };
+      }
+      throw new Error(`unexpected cmd ${cmd}`);
+    });
+
+    await renderWriting();
+    await waitFor(() => {
+      const editor = document.querySelector('.ProseMirror');
+      expect(editor?.textContent ?? '').toContain('resolute');
+    });
+
+    fireEvent.click(screen.getByText(/Submit for grading/i));
+
+    await waitFor(() => expect(screen.getByText(/Saved awaiting feedback/i)).toBeDefined());
+    const firstCall = invokeMock.mock.calls.find((c) => c[0] === 'submit_writing')!;
+    const firstInput = (firstCall[1] as { input: { operation_id: string; attempt_id: string } })
+      .input;
+
+    const retryButton = await screen.findByRole('button', { name: /Retry feedback/i });
+    await waitFor(() => expect(retryButton.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(retryButton);
+
+    await waitFor(() => expect(screen.getByText(/Correct usage/i)).toBeDefined());
+    const submitCalls = invokeMock.mock.calls.filter((c) => c[0] === 'submit_writing');
+    expect(submitCalls.length).toBe(2);
+    const secondInput = (
+      submitCalls[1]![1] as { input: { operation_id: string; attempt_id: string } }
+    ).input;
+    expect(secondInput.operation_id).toBe(firstInput.operation_id);
+    expect(secondInput.attempt_id).toBe(firstInput.attempt_id);
   });
 });

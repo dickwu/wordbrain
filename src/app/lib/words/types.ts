@@ -7,10 +7,7 @@ export interface WordRecord {
   stateSource: string | null;
   freqRank: number | null;
   exposureCount: number;
-  /**
-   * Learning-loop counter; mirrors `words.usage_count` on the Rust side.
-   * UI-facing "level" is derived as `Math.min(10, usageCount)`.
-   */
+  /** Learning-loop counter; mirrors `words.usage_count` on the Rust side. */
   usageCount: number;
   // Backend now_ms() returns ms since epoch; keep the raw number and let the UI format.
   markedKnownAt: number | null;
@@ -18,19 +15,16 @@ export interface WordRecord {
   materialCount: number;
 }
 
-/**
- * Helper for the Level (0–10) column on the Words view. Centralised so the
- * derivation matches the Rust-side `MIN(10, usage_count)` exactly.
- */
-export function levelFromUsage(usageCount: number): number {
+/** Normalize persisted practice evidence before rendering it as a count. */
+export function practiceCountFromUsage(usageCount: number): number {
   if (typeof usageCount !== 'number' || !Number.isFinite(usageCount) || usageCount <= 0) {
     return 0;
   }
-  return Math.min(10, Math.floor(usageCount));
+  return Math.floor(usageCount);
 }
 
 export interface ListWordsFilter {
-  states?: Array<'known' | 'learning'>;
+  states?: WordState[];
   sources?: string[];
   searchPrefix?: string;
 }

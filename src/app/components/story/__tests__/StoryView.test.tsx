@@ -48,6 +48,7 @@ beforeEach(() => {
 
 afterEach(() => {
   delete (window as unknown as { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__;
+  window.localStorage.clear();
   vi.resetModules();
 });
 
@@ -84,7 +85,7 @@ describe('StoryView', () => {
     expect(screen.getByText('bravo')).toBeDefined();
   });
 
-  it('clicking Generate persists the story + renders blanks; +1 fires on answer', async () => {
+  it('clicking Generate renders free cloze first and persists answers through submit_story_answer', async () => {
     const story = {
       material_id: 42,
       story_text: 'The {{1}} pondered the {{2}}.',
@@ -114,7 +115,21 @@ describe('StoryView', () => {
       }
       if (cmd === 'list_story_history') return [];
       if (cmd === 'generate_story') return story;
-      if (cmd === 'register_word_use') return ((args?.wordId as number) ?? 0) + 1;
+      if (cmd === 'submit_story_answer') {
+        const input = (args ?? {})['input'] as Record<string, unknown>;
+        return {
+          operation_id: input.operation_id,
+          attempt_id: input.attempt_id,
+          material_id: input.material_id,
+          word_id: input.word_id,
+          blank_index: input.blank_index,
+          picked: input.picked,
+          correct: input.correct,
+          assisted: input.assisted,
+          explanation: null,
+          new_usage_count: 1,
+        };
+      }
       throw new Error(`unexpected cmd ${cmd}`);
     });
 
@@ -122,24 +137,85 @@ describe('StoryView', () => {
     fireEvent.click(await screen.findByText(/Generate story/i));
 
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('generate_story', { wordIds: [1, 2] });
+      const call = firstGenerateStoryCall();
+      expect(call?.[1]).toMatchObject({ wordIds: [1, 2] });
+      expect((call?.[1] as { operationId: string }).operationId).toMatch(/^story-generation-/);
     });
 
     // Wait for the generated story prose so we know the selects are mounted.
     await waitFor(() => expect(screen.getByText(/pondered/)).toBeDefined());
 
-    const selects = screen.getAllByTestId('cloze-select');
-    expect(selects.length).toBe(2);
+    expect(screen.queryAllByTestId('cloze-select').length).toBe(0);
+    const inputs = screen.getAllByLabelText(/Blank .* answer/i);
+    expect(inputs.length).toBe(2);
 
-    // Pick the correct option for the first blank ('alpha').
-    fireEvent.change(selects[0]!, { target: { value: 'alpha' } });
+    fireEvent.change(inputs[0]!, { target: { value: 'alpha' } });
+    fireEvent.click(screen.getAllByText('Check')[0]!);
 
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('register_word_use', {
-        wordId: 1,
-        surface: 'story_review',
+      const calls = invokeMock.mock.calls.filter((c) => c[0] === 'submit_story_answer');
+      expect(calls.length).toBe(1);
+      expect(calls[0]![1]).toMatchObject({
+        input: {
+          material_id: 42,
+          word_id: 1,
+          blank_index: 0,
+          picked: 'alpha',
+          correct: true,
+          assisted: false,
+          revealed_before_answer: false,
+        },
       });
     });
+  });
+
+  it('does not leak generated target words through history titles before answering', async () => {
+    const story = {
+      material_id: 88,
+      story_text: 'The {{1}} waited quietly.',
+      tiptap_json: '{}',
+      blanks: [
+        {
+          index: 0,
+          target_word_id: 1,
+          options: ['alpha', 'apex', 'amber', 'angle'],
+          correct_index: 0,
+        },
+      ],
+    };
+    let historyCalls = 0;
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'recent_practice_words') {
+        return [
+          { id: 1, lemma: 'alpha', usageCount: 0, level: 0, firstSeenAt: 0, state: 'learning' },
+        ];
+      }
+      if (cmd === 'list_story_history') {
+        historyCalls += 1;
+        return historyCalls > 1
+          ? [
+              {
+                material_id: 88,
+                title: 'AI Story · alpha +0',
+                created_at: 1_700_000_000_088,
+                read_at: null,
+                blank_count: 1,
+              },
+            ]
+          : [];
+      }
+      if (cmd === 'generate_story') return story;
+      throw new Error(`unexpected cmd ${cmd}`);
+    });
+
+    await renderStory();
+    fireEvent.click(await screen.findByText(/Generate story/i));
+
+    await waitFor(() => expect(screen.getByText(/waited quietly/)).toBeDefined());
+    expect(screen.getByLabelText(/Blank 1 answer/i)).toBeDefined();
+    expect(screen.queryByText('AI Story · alpha +0')).toBeNull();
+    expect(screen.queryByText('alpha')).toBeNull();
   });
 
   it('wrong answer triggers explanation IPC and renders the explanation block', async () => {
@@ -157,7 +233,7 @@ describe('StoryView', () => {
       ],
     };
 
-    invokeMock.mockImplementation(async (cmd: string) => {
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'recent_practice_words') {
         return [
           {
@@ -172,24 +248,46 @@ describe('StoryView', () => {
       }
       if (cmd === 'list_story_history') return [];
       if (cmd === 'generate_story') return story;
-      if (cmd === 'register_word_use') return 1;
+      if (cmd === 'submit_story_answer') {
+        const input = (args ?? {})['input'] as Record<string, unknown>;
+        return {
+          operation_id: input.operation_id,
+          attempt_id: input.attempt_id,
+          material_id: input.material_id,
+          word_id: input.word_id,
+          blank_index: input.blank_index,
+          picked: input.picked,
+          correct: input.correct,
+          assisted: input.assisted,
+          explanation: null,
+          new_usage_count: 1,
+        };
+      }
       if (cmd === 'generate_mcq_explanation') return 'A pebble is a small stone, not a ghost.';
+      if (cmd === 'save_story_explanation') return true;
       throw new Error(`unexpected cmd ${cmd}`);
     });
 
-    await renderStory();
+    const firstRender = await renderStory();
     fireEvent.click(await screen.findByText(/Generate story/i));
 
     await waitFor(() => expect(screen.getByText(/appeared/)).toBeDefined());
 
+    fireEvent.click(screen.getByText('Show choices'));
     const select = screen.getByTestId('cloze-select');
-    // 'pebble' is a wrong answer (correct is 'phantom').
     fireEvent.change(select, { target: { value: 'pebble' } });
+    fireEvent.click(screen.getByText('Check'));
 
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('register_word_use', {
-        wordId: 5,
-        surface: 'story_review',
+      const calls = invokeMock.mock.calls.filter((c) => c[0] === 'submit_story_answer');
+      expect(calls[0]![1]).toMatchObject({
+        input: {
+          word_id: 5,
+          picked: 'pebble',
+          correct: false,
+          assisted: true,
+          revealed_before_answer: true,
+        },
       });
     });
     await waitFor(() => {
@@ -197,6 +295,7 @@ describe('StoryView', () => {
       expect(calls.length).toBe(1);
     });
     await waitFor(() => {
+      expect(invokeMock.mock.calls.some((c) => c[0] === 'save_story_explanation')).toBe(true);
       expect(screen.getByText(/pebble is a small stone/i)).toBeDefined();
     });
   });
@@ -264,10 +363,12 @@ describe('StoryView', () => {
     const bravoTag = screen.getByText('bravo').closest('[role="button"]');
     expect(bravoTag).toBeTruthy();
     fireEvent.click(bravoTag!);
-    fireEvent.click(screen.getByText(/Generate story/i));
+    fireEvent.click(screen.getByRole('button', { name: /Generate story/i }));
 
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('generate_story', { wordIds: [1] });
+      const call = firstGenerateStoryCall();
+      expect(call?.[1]).toMatchObject({ wordIds: [1] });
+      expect((call?.[1] as { operationId: string }).operationId).toMatch(/^story-generation-/);
     });
   });
 
@@ -302,11 +403,70 @@ describe('StoryView', () => {
     await screen.findByText(/Generate story/i);
 
     fireEvent.click(screen.getByLabelText('Remove bravo'));
-    fireEvent.click(screen.getByText(/Generate story/i));
+    fireEvent.click(screen.getByRole('button', { name: /Generate story/i }));
 
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('generate_story', { wordIds: [1] });
+      const call = firstGenerateStoryCall();
+      expect(call?.[1]).toMatchObject({ wordIds: [1] });
+      expect((call?.[1] as { operationId: string }).operationId).toMatch(/^story-generation-/);
     });
+  });
+
+  it('reuses the same story generation operation after a failed response and clears it on success', async () => {
+    const story = {
+      material_id: 77,
+      story_text: 'The {{1}} returned.',
+      tiptap_json: '{}',
+      blanks: [
+        {
+          index: 0,
+          target_word_id: 1,
+          options: ['alpha', 'apex', 'amber', 'angle'],
+          correct_index: 0,
+        },
+      ],
+    };
+    let generationAttempts = 0;
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'recent_practice_words') {
+        return [
+          { id: 1, lemma: 'alpha', usageCount: 0, level: 0, firstSeenAt: 0, state: 'learning' },
+        ];
+      }
+      if (cmd === 'list_story_history') return [];
+      if (cmd === 'generate_story') {
+        generationAttempts += 1;
+        if (generationAttempts === 1) {
+          throw new Error('lost response');
+        }
+        return story;
+      }
+      throw new Error(`unexpected cmd ${cmd}`);
+    });
+
+    const firstRender = await renderStory();
+    fireEvent.click(await screen.findByText(/Generate story/i));
+
+    await waitFor(() => {
+      expect(generationAttempts).toBe(1);
+      expect(window.localStorage.getItem('wordbrain:recovery:preview:storyGeneration:1')).toMatch(
+        /^story-generation-/
+      );
+    });
+    firstRender.unmount();
+
+    await renderStory();
+    fireEvent.click(await screen.findByRole('button', { name: /Generate story/i }));
+    await waitFor(() => expect(generationAttempts).toBe(2), { timeout: 3000 });
+    await waitFor(() => expect(screen.getByText(/returned/)).toBeDefined(), { timeout: 3000 });
+
+    const calls = invokeMock.mock.calls.filter((c) => c[0] === 'generate_story');
+    expect(calls.length).toBe(2);
+    expect((calls[0]![1] as { operationId: string }).operationId).toBe(
+      (calls[1]![1] as { operationId: string }).operationId
+    );
+    expect(window.localStorage.getItem('wordbrain:recovery:preview:storyGeneration:1')).toBeNull();
   });
 
   it('loads a clicked history story', async () => {
@@ -363,13 +523,14 @@ describe('StoryView', () => {
 
     await renderStory();
     await waitFor(() => expect(screen.getByText('New Story')).toBeDefined());
-    expect(screen.getByText(/No recent low-level words/i)).toBeDefined();
+    expect(screen.getByText(/No practice words/i)).toBeDefined();
 
     const oldButton = screen.getByText('Old Story').closest('button');
     expect(oldButton).toBeTruthy();
     fireEvent.click(oldButton!);
 
-    await waitFor(() => expect(screen.getAllByText(/Old/).length).toBeGreaterThan(1));
+    await waitFor(() => expect(screen.getByText(/Old/)).toBeDefined());
+    expect(screen.getByLabelText(/Blank 1 answer/i)).toBeDefined();
     expect(invokeMock).toHaveBeenCalledWith('load_story', { materialId: 1 });
   });
 
@@ -425,7 +586,8 @@ describe('StoryView', () => {
     const originalButton = screen.getByText('Original Story').closest('button');
     expect(originalButton).toBeTruthy();
     fireEvent.click(originalButton!);
-    await waitFor(() => expect(screen.getAllByText(/Original/).length).toBeGreaterThan(1));
+    await waitFor(() => expect(screen.getByText(/Original/)).toBeDefined());
+    expect(screen.getByLabelText(/Blank 1 answer/i)).toBeDefined();
 
     fireEvent.click(screen.getByText(/Regenerate and overwrite/i));
 
@@ -472,11 +634,130 @@ describe('StoryView', () => {
     await renderStory();
     const loadedButton = await screen.findByText('Loaded Story');
     fireEvent.click(loadedButton.closest('button')!);
-    await waitFor(() => expect(screen.getAllByText(/Loaded/).length).toBeGreaterThan(1));
+    await waitFor(() => expect(screen.getByText(/Loaded/)).toBeDefined());
+    expect(screen.getByLabelText(/Blank 1 answer/i)).toBeDefined();
 
     fireEvent.click(screen.getByText(/Generate new story/i));
 
     await waitFor(() => expect(screen.getByText(/Generate story/i)).toBeDefined());
     expect(screen.getByText('echo')).toBeDefined();
   });
+
+  it('clears restored story answer state after confirmed delete', async () => {
+    window.localStorage.setItem(
+      'wordbrain:recovery:preview:storyReview:55',
+      JSON.stringify([{ index: 0, attemptId: 'a', operationId: 'o', picked: 'alpha' }])
+    );
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'recent_practice_words') return [];
+      if (cmd === 'list_story_history') {
+        return [
+          {
+            material_id: 55,
+            title: 'Disposable Story',
+            created_at: 1_700_000_000_055,
+            read_at: null,
+            blank_count: 1,
+          },
+        ];
+      }
+      if (cmd === 'delete_story') return true;
+      throw new Error(`unexpected cmd ${cmd}`);
+    });
+
+    await renderStory();
+    await screen.findByText('Disposable Story');
+    fireEvent.click(screen.getByLabelText('Delete Disposable Story'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('delete_story', { materialId: 55 });
+      expect(window.localStorage.getItem('wordbrain:recovery:preview:storyReview:55')).toBeNull();
+    });
+  });
+
+  it('restores saved story answers on history reopen and redo creates a new attempt id', async () => {
+    const story = {
+      material_id: 123,
+      story_text: 'The {{1}} returned.',
+      tiptap_json: '{}',
+      blanks: [
+        {
+          index: 0,
+          target_word_id: 1,
+          options: ['alpha', 'apex', 'amber', 'angle'],
+          correct_index: 0,
+        },
+      ],
+    };
+    window.localStorage.setItem(
+      'wordbrain:recovery:preview:storyReview:123',
+      JSON.stringify([
+        {
+          index: 0,
+          attemptId: 'story-attempt-old',
+          operationId: 'story-op-old',
+          picked: 'apex',
+          answered: true,
+          correct: false,
+          assisted: true,
+          choicesVisible: true,
+          explanation: 'Stored explanation',
+        },
+      ])
+    );
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'recent_practice_words') return [];
+      if (cmd === 'list_story_history') {
+        return [
+          {
+            material_id: 123,
+            title: 'Saved Story',
+            created_at: 1_700_000_000_123,
+            read_at: null,
+            blank_count: 1,
+          },
+        ];
+      }
+      if (cmd === 'load_story') return story;
+      if (cmd === 'submit_story_answer') {
+        const input = (args ?? {})['input'] as Record<string, unknown>;
+        return {
+          operation_id: input.operation_id,
+          attempt_id: input.attempt_id,
+          material_id: input.material_id,
+          word_id: input.word_id,
+          blank_index: input.blank_index,
+          picked: input.picked,
+          correct: input.correct,
+          assisted: input.assisted,
+          explanation: null,
+          new_usage_count: 2,
+        };
+      }
+      throw new Error(`unexpected cmd ${cmd}`);
+    });
+
+    await renderStory();
+    fireEvent.click((await screen.findByText('Saved Story')).closest('button')!);
+    await waitFor(() => expect(screen.getByText('Stored explanation')).toBeDefined());
+
+    fireEvent.click(screen.getByText('Redo'));
+    fireEvent.change(screen.getByLabelText(/Blank 1 answer/i), { target: { value: 'alpha' } });
+    fireEvent.click(screen.getByText('Check'));
+
+    await waitFor(() => {
+      const call = invokeMock.mock.calls.find((c) => c[0] === 'submit_story_answer');
+      expect(call?.[1]).toMatchObject({ input: { picked: 'alpha', correct: true } });
+      const input = (call?.[1] as { input: { attempt_id: string; operation_id: string } }).input;
+      expect(input.attempt_id).not.toBe('story-attempt-old');
+      expect(input.operation_id).not.toBe('story-op-old');
+    });
+  });
 });
+
+function firstGenerateStoryCall() {
+  return invokeMock.mock.calls.find((c) => c[0] === 'generate_story');
+}

@@ -98,12 +98,17 @@ pub async fn register_word_use(word_id: i64, surface: &str) -> DbResult<u32> {
 
 /// Return up to `limit` candidate words for the Story / Writing sidebars.
 ///
-/// SQL contract (mirrors §Constraints "Recent-words selection" in the spec):
+/// This is now a legacy feed over explicitly enrolled learning words. It no
+/// longer applies a hard recent window because the shared learning policy must
+/// be able to surface old weak words (Q02). Imported / seed-only unknown words
+/// are deliberately excluded so the selector does not auto-enroll whole
+/// materials as practice tasks.
+///
+/// SQL contract:
 /// ```sql
 /// SELECT … FROM words
-/// WHERE state IN ('learning','unknown')
-///   AND first_seen_at >= <now-window_days>
-/// ORDER BY usage_count ASC, first_seen_at DESC
+/// WHERE state = 'learning'
+/// ORDER BY usage_count ASC, COALESCE(first_seen_at, 0) ASC, id ASC
 /// LIMIT ?
 /// ```
 /// The composite index `idx_words_usage_count_first_seen` makes the
@@ -115,24 +120,21 @@ pub async fn register_word_use(word_id: i64, surface: &str) -> DbResult<u32> {
 /// codebase's INTEGER-timestamp convention.
 pub async fn recent_practice_words_on_conn(
     conn: &Connection,
-    window_days: u32,
+    _window_days: u32,
     limit: u32,
 ) -> DbResult<Vec<RecentWord>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let cutoff_ms = super::now_ms() - (window_days as i64) * 86_400_000;
 
     let mut rows = conn
         .query(
             "SELECT id, lemma, usage_count, first_seen_at, state \
                FROM words \
-              WHERE state IN ('learning','unknown') \
-                AND first_seen_at IS NOT NULL \
-                AND first_seen_at >= ?1 \
-              ORDER BY usage_count ASC, first_seen_at DESC \
-              LIMIT ?2",
-            turso::params![Value::Integer(cutoff_ms), Value::Integer(limit as i64)],
+              WHERE state = 'learning' \
+              ORDER BY usage_count ASC, COALESCE(first_seen_at, 0) ASC, id ASC \
+              LIMIT ?1",
+            turso::params![Value::Integer(limit as i64)],
         )
         .await?;
 
@@ -279,15 +281,16 @@ mod tests {
         seed(&conn, "alpha", "learning", 2, now - 1_000).await; // higher level
         seed(&conn, "bravo", "learning", 0, now - 2_000).await; // older same-level
         seed(&conn, "charlie", "unknown", 0, now - 500).await; // newer same-level
-                                                               // Out of window — must NOT appear.
+                                                               // Old but explicitly enrolled — must still appear.
         seed(&conn, "delta", "learning", 0, now - 30 * 86_400_000).await;
-        // 'known' state — must NOT appear regardless of recency.
+        // Not enrolled — must NOT appear regardless of recency.
         seed(&conn, "echo", "known", 0, now - 1_000).await;
+        seed(&conn, "foxtrot", "unknown", 0, now - 100).await;
 
         let rows = recent_practice_words_on_conn(&conn, 14, 50).await.unwrap();
         let lemmas: Vec<&str> = rows.iter().map(|r| r.lemma.as_str()).collect();
-        // Both level-0 rows come first; among them the newer (charlie) wins.
-        assert_eq!(lemmas, vec!["charlie", "bravo", "alpha"]);
+        // Level-0 rows come first; among them the older enrolled word wins.
+        assert_eq!(lemmas, vec!["delta", "bravo", "alpha"]);
 
         // Level derivation surface check — never exceeds 10, never negative.
         for r in &rows {

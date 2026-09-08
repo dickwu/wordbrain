@@ -1,9 +1,14 @@
 // Thin wrapper around `@tauri-apps/api/core.invoke`. All WordBrain IPC goes
 // through here so commands are typed and mockable in unit tests.
 import { invoke } from '@tauri-apps/api/core';
+import type { CardKind, PersistedCard, SchedulingUpdate } from './srs';
 
 export const isTauri = (): boolean =>
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+export async function waitForDatabase(): Promise<string> {
+  return invoke<string>('wait_for_database');
+}
 
 export async function seedKnownFromFrequency(cutoff: number): Promise<number> {
   return invoke<number>('seed_known_from_frequency', { cutoff });
@@ -119,14 +124,7 @@ export interface MaterialForWord {
   title: string;
   /** Routes profile-drawer clicks: docs → Reader, ai_story → Story view. */
   source_kind:
-    | 'paste'
-    | 'file'
-    | 'url'
-    | 'epub'
-    | 'epub_chapter'
-    | 'ai_story'
-    | 'writing_submission'
-    | string;
+    'paste' | 'file' | 'url' | 'epub' | 'epub_chapter' | 'ai_story' | 'writing_submission' | string;
   created_at: number;
   read_at: number | null;
   occurrence_count: number;
@@ -205,29 +203,18 @@ export async function recommendNext(
 
 export interface AddToSrsOutcome {
   word_id: number;
+  card_kind: CardKind;
   already_scheduled: boolean;
   due: number;
+  revision: number;
 }
 
-export interface DueCardIpc {
-  word_id: number;
-  lemma: string;
-  stability: number;
-  difficulty: number;
-  elapsed_days: number;
-  scheduled_days: number;
-  reps: number;
-  lapses: number;
-  last_review: number | null;
-  due: number;
-}
+export type DueCardIpc = PersistedCard;
 
-export interface SchedulingUpdateIpc {
-  stability: number;
-  difficulty: number;
-  elapsed_days: number;
-  scheduled_days: number;
-  due: number;
+export interface SchedulingUpdateIpc extends SchedulingUpdate {
+  scheduler_version?: string;
+  params_json?: string;
+  prompt_json?: string;
 }
 
 export interface ApplyRatingOutcome {
@@ -235,6 +222,9 @@ export interface ApplyRatingOutcome {
   lapses: number;
   due: number;
   graduated_to_known: boolean;
+  revision: number;
+  schedule_epoch: number;
+  replayed: boolean;
 }
 
 export async function addToSrs(lemma: string): Promise<AddToSrsOutcome> {
@@ -257,7 +247,14 @@ export async function applySrsRating(
   lemma: string,
   rating: number,
   update: SchedulingUpdateIpc,
-  opts?: { nowOverride?: number; graduationReps?: number }
+  opts?: {
+    nowOverride?: number;
+    graduationReps?: number;
+    cardKind?: CardKind;
+    expectedRevision?: number;
+    operationId?: string;
+    inputFingerprint?: string;
+  }
 ): Promise<ApplyRatingOutcome> {
   return invoke<ApplyRatingOutcome>('apply_srs_rating', {
     lemma,
@@ -265,7 +262,43 @@ export async function applySrsRating(
     update,
     nowOverride: opts?.nowOverride ?? null,
     graduationReps: opts?.graduationReps ?? null,
+    cardKind: opts?.cardKind ?? null,
+    expectedRevision: opts?.expectedRevision ?? null,
+    operationId: opts?.operationId ?? null,
+    inputFingerprint: opts?.inputFingerprint ?? null,
   });
+}
+
+export interface UpdateLearningCardPromptInput {
+  operation_id: string;
+  input_fingerprint: string;
+  lemma: string;
+  card_kind: CardKind;
+  expected_revision: number;
+  expected_schedule_epoch: number;
+  edit_kind: 'answer_correction' | 'focus_sense_replacement';
+  prompt: {
+    focus_sense: string;
+    gloss: string | null;
+    part_of_speech: string | null;
+    accepted_forms: string[];
+    context: string | null;
+    provenance: string | null;
+    snapshot?: unknown;
+  };
+  now_ms: number;
+}
+
+export interface UpdateLearningCardPromptOutcome {
+  revision: number;
+  schedule_epoch: number;
+  replayed: boolean;
+}
+
+export async function updateLearningCardPrompt(
+  input: UpdateLearningCardPromptInput
+): Promise<UpdateLearningCardPromptOutcome> {
+  return invoke<UpdateLearningCardPromptOutcome>('update_learning_card_prompt', { input });
 }
 
 // ---------------------------------------------------------------------------
@@ -370,6 +403,10 @@ export async function recentPracticeWordsIpc(
 // ---------------------------------------------------------------------------
 
 export interface SrsSnapshotIpc {
+  revision: number;
+  prompt_json: string;
+  card_kind: CardKind;
+  enabled: boolean;
   stability: number;
   difficulty: number;
   scheduled_days: number;
@@ -377,13 +414,29 @@ export interface SrsSnapshotIpc {
   lapses: number;
   last_review: number | null;
   due: number;
+  schedule_epoch: number;
+  legacy_status: string | null;
 }
-
 export interface ReviewLogEntryIpc {
+  card_kind: CardKind;
+  schedule_epoch: number;
+  operation_id: string | null;
   rating: number;
   reviewed_at: number;
   prev_stability: number | null;
   new_stability: number | null;
+  legacy_status: string | null;
+}
+
+export interface PracticeEvidenceEntryIpc {
+  card_kind: CardKind | null;
+  activity: string;
+  outcome: string;
+  rating: number | null;
+  assisted: boolean;
+  revealed_before_answer: boolean;
+  occurred_at: number;
+  material_id: number | null;
 }
 
 export interface LookupSummaryIpc {
@@ -405,7 +458,9 @@ export interface WordProfileIpc {
   marked_known_at: number | null;
   user_note: string | null;
   srs: SrsSnapshotIpc | null;
+  srs_cards: SrsSnapshotIpc[];
   recent_reviews: ReviewLogEntryIpc[];
+  recent_attempts: PracticeEvidenceEntryIpc[];
   lookup: LookupSummaryIpc | null;
   story_uses: number;
   writing_uses: number;
@@ -489,8 +544,11 @@ export interface StoryHistoryItemIpc {
   blank_count: number;
 }
 
-export async function generateStory(wordIds: number[]): Promise<StoryMaterialIpc> {
-  return invoke<StoryMaterialIpc>('generate_story', { wordIds });
+export async function generateStory(
+  wordIds: number[],
+  operationId?: string | null
+): Promise<StoryMaterialIpc> {
+  return invoke<StoryMaterialIpc>('generate_story', { wordIds, operationId: operationId ?? null });
 }
 
 export async function listStoryHistory(): Promise<StoryHistoryItemIpc[]> {
@@ -507,6 +565,48 @@ export async function deleteStory(materialId: number): Promise<boolean> {
 
 export async function regenerateStory(materialId: number): Promise<StoryMaterialIpc> {
   return invoke<StoryMaterialIpc>('regenerate_story', { materialId });
+}
+
+export interface SubmitStoryAnswerInput {
+  operation_id: string;
+  attempt_id: string;
+  material_id: number;
+  word_id: number;
+  blank_index: number;
+  picked: string;
+  correct: boolean;
+  assisted: boolean;
+  revealed_before_answer: boolean;
+  explanation?: string | null;
+  duration_ms?: number | null;
+}
+
+export interface StoryAnswerOutcomeIpc {
+  operation_id: string;
+  attempt_id: string;
+  material_id: number;
+  word_id: number;
+  blank_index: number;
+  picked: string;
+  correct: boolean;
+  assisted: boolean;
+  explanation: string | null;
+  new_usage_count: number;
+}
+
+export async function submitStoryAnswer(
+  input: SubmitStoryAnswerInput
+): Promise<StoryAnswerOutcomeIpc> {
+  return invoke<StoryAnswerOutcomeIpc>('submit_story_answer', { input });
+}
+
+export async function saveStoryExplanation(
+  attemptId: string,
+  explanation: string
+): Promise<boolean> {
+  return invoke<boolean>('save_story_explanation', {
+    input: { attempt_id: attemptId, explanation },
+  });
 }
 
 export async function generateMcqExplanation(
@@ -554,12 +654,17 @@ export interface WritingFeedbackIpc {
   usage_explanation: string;
   synonym_spans: WritingSynonymSpan[];
   new_usage_count: number;
+  operation_id: string;
+  attempt_id: string;
+  status: 'completed' | 'pending_feedback';
 }
 
 export interface SubmitWritingInput {
   target_word_id: number;
   raw_text: string;
   tiptap_json: string;
+  operation_id?: string;
+  attempt_id?: string;
 }
 
 export async function submitWriting(input: SubmitWritingInput): Promise<WritingFeedbackIpc> {

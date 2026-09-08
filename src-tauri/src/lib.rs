@@ -46,6 +46,7 @@ pub fn run() {
             // panel can render ✅/❌ without a startup race.
             ai::chain::warm_provider_cache();
 
+            db::prepare_init();
             let handle_db = handle.clone();
             tauri::async_runtime::spawn(async move {
                 if let Err(e) = db::init(&handle_db).await {
@@ -56,6 +57,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::ping,
+            commands::wait_for_database,
             commands::words::seed_known_from_frequency,
             commands::words::get_all_known_lemmas,
             commands::words::get_all_known_names,
@@ -94,22 +96,34 @@ pub fn run() {
             commands::materials::recommend_next,
             commands::materials::parse_epub,
             commands::srs::add_to_srs,
+            commands::srs::add_card_to_srs,
             commands::srs::is_in_srs,
             commands::srs::list_due_srs,
             commands::srs::count_due_srs,
             commands::srs::apply_srs_rating,
+            commands::srs::update_learning_card_prompt,
             commands::network::build_network,
             commands::network::cluster_for_word,
             commands::usage::register_word_use,
             commands::usage::recent_practice_words,
             commands::profile::word_profile,
             commands::stats::learning_stats,
+            commands::learning::add_learning_card,
+            commands::learning::start_learning_session,
+            commands::learning::capture_learning_target,
+            commands::learning::pause_learning_session,
+            commands::learning::resume_learning_session,
+            commands::learning::record_session_item_event,
+            commands::learning::submit_learning_review,
+            commands::learning::record_practice_attempt,
             commands::story::generate_story,
             commands::story::list_story_history,
             commands::story::load_story,
             commands::story::delete_story,
             commands::story::regenerate_story,
             commands::story::generate_mcq_explanation,
+            commands::story::submit_story_answer,
+            commands::story::save_story_explanation,
             commands::writing::submit_writing,
             ai::chain::ai_provider_status,
         ])

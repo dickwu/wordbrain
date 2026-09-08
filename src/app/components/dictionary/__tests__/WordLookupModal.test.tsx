@@ -65,6 +65,90 @@ describe('WordLookupModal SRS controls', () => {
       expect(screen.queryByRole('button', { name: /add to srs/i })).toBeNull();
     });
   });
+
+  it('captures focus sense, accepted answers, and cached dictionary snapshot when adding to learning', async () => {
+    const onAddToLearning = vi.fn();
+    vi.mocked(isInSrs).mockResolvedValue(false);
+    vi.mocked(lookupRemoteDictionary).mockResolvedValue({
+      query: 'ephemeral',
+      elapsed_ms: 12,
+      entries: [
+        {
+          dictionary_id: 1,
+          dictionary_name: 'Local API',
+          headword: 'ephemeral',
+          definition_html: '<p>lasting briefly</p>',
+          definition_page_html: '<article>lasting briefly</article>',
+          definition_text: 'lasting briefly',
+          asset_base_url: 'https://dict.example.test/',
+          resolved_from: null,
+        },
+      ],
+    });
+
+    renderModal('ephemeral', { autoSearch: true, onAddToLearning });
+
+    await waitFor(() =>
+      expect(lookupRemoteDictionary).toHaveBeenCalledWith('ephemeral', expect.anything())
+    );
+    fireEvent.change(await screen.findByLabelText('Focus sense'), {
+      target: { value: 'short-lived' },
+    });
+    fireEvent.change(screen.getByLabelText('Accepted answers'), {
+      target: { value: 'brief, fleeting' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /add to learning/i }));
+
+    await waitFor(() =>
+      expect(onAddToLearning).toHaveBeenCalledWith(
+        expect.objectContaining({
+          lemma: 'ephemeral',
+          surface: 'ephemeral',
+          focus_sense: 'short-lived',
+          accepted_answers: ['brief', 'fleeting'],
+          dictionary_name: 'Local API',
+          entry_headword: 'ephemeral',
+          prompt_snapshot: {
+            query: 'ephemeral',
+            html: '<article>lasting briefly</article>',
+            text: 'lasting briefly',
+          },
+        })
+      )
+    );
+  });
+
+  it('reports existing learning cards without claiming the focus was replaced', async () => {
+    const onAddToLearning = vi.fn(async () => ({ already_scheduled: true }));
+    vi.mocked(isInSrs).mockResolvedValue(false);
+    vi.mocked(lookupRemoteDictionary).mockResolvedValue({
+      query: 'resilient',
+      elapsed_ms: 12,
+      entries: [
+        {
+          dictionary_id: 1,
+          dictionary_name: 'Local API',
+          headword: 'resilient',
+          definition_html: '<p>able to recover</p>',
+          definition_page_html: '<article>able to recover</article>',
+          definition_text: 'able to recover',
+          asset_base_url: 'https://dict.example.test/',
+          resolved_from: null,
+        },
+      ],
+    });
+
+    renderModal('resilient', { autoSearch: true, onAddToLearning });
+
+    fireEvent.change(await screen.findByLabelText('Focus sense'), {
+      target: { value: 'able to recover after difficulty' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /add to learning/i }));
+
+    expect(
+      await screen.findByText(/already in learning; keeping the existing focus/i)
+    ).toBeDefined();
+  });
 });
 
 describe('WordLookupModal auto-search', () => {

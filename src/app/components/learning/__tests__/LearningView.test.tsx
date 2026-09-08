@@ -8,6 +8,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { funnelSegments } from '../LearningView';
+import type { DailyPlanSummary } from '../LearningView';
 
 const STATS_FIXTURE = {
   unknown_count: 40,
@@ -47,6 +48,8 @@ beforeEach(() => {
         },
       ];
     }
+    if (cmd === 'get_setting') return null;
+    if (cmd === 'set_setting') return null;
     if (cmd === 'recent_practice_words') {
       return [
         { id: 1, lemma: 'alpha', usageCount: 0, level: 0, firstSeenAt: 0, state: 'learning' },
@@ -66,6 +69,11 @@ async function renderHub(overrides?: {
   onNavigate?: (v: string) => void;
   onOpenMaterial?: (id: number) => void;
   onDrillLemma?: (l: string) => void;
+  dailyPlan?: DailyPlanSummary;
+  onStartDailySession?: (budget: number) => void;
+  onContinueDailySession?: () => void;
+  onPauseDailySession?: () => void;
+  onToggleFormRecall?: (enabled: boolean) => void;
 }) {
   const { LearningView } = await import('../LearningView');
   const onNavigate = overrides?.onNavigate ?? vi.fn();
@@ -78,6 +86,11 @@ async function renderHub(overrides?: {
           onNavigate={onNavigate as never}
           onOpenMaterial={onOpenMaterial}
           onDrillLemma={onDrillLemma}
+          dailyPlan={overrides?.dailyPlan}
+          onStartDailySession={overrides?.onStartDailySession as never}
+          onContinueDailySession={overrides?.onContinueDailySession}
+          onPauseDailySession={overrides?.onPauseDailySession}
+          onToggleFormRecall={overrides?.onToggleFormRecall}
         />
       </AntApp>
     </ConfigProvider>
@@ -128,5 +141,111 @@ describe('LearningView hub', () => {
     const { onDrillLemma } = await renderHub();
     fireEvent.click(screen.getByText('alpha'));
     expect(onDrillLemma).toHaveBeenCalledWith('alpha');
+  });
+
+  it('starts a daily session with the selected budget and separates due left from budget done', async () => {
+    const onStartDailySession = vi.fn();
+    await renderHub({
+      onStartDailySession,
+      dailyPlan: {
+        session_id: null,
+        status: 'new',
+        timezone: 'America/Winnipeg',
+        budget_minutes: 10,
+        estimated_minutes: 10,
+        budget_task_count: 8,
+        completed_budget_count: 0,
+        due_total: 19,
+        due_remaining: 19,
+        overdue_count: 4,
+        unfinished_count: 0,
+        again_ready_count: 2,
+        weak_old_count: 1,
+        new_available_count: 3,
+        form_recall_enabled: false,
+      },
+    });
+
+    fireEvent.click(screen.getByText('15 min'));
+    fireEvent.click(screen.getByRole('button', { name: 'Start today' }));
+
+    expect(screen.getByText('0 budget done')).toBeDefined();
+    expect(screen.getByText('19 due left')).toBeDefined();
+    expect(screen.getByText('2 Again ready')).toBeDefined();
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('set_setting', {
+        key: 'learning.policy.session_minutes',
+        value: JSON.stringify(15),
+      })
+    );
+    expect(onStartDailySession).toHaveBeenCalledWith(15);
+  });
+
+  it('continues and pauses a resumable daily session', async () => {
+    const onContinueDailySession = vi.fn();
+    const onPauseDailySession = vi.fn();
+    await renderHub({
+      onContinueDailySession,
+      onPauseDailySession,
+      dailyPlan: {
+        session_id: 'sess-1',
+        status: 'paused',
+        timezone: 'America/Winnipeg',
+        budget_minutes: 5,
+        estimated_minutes: 3,
+        budget_task_count: 5,
+        completed_budget_count: 3,
+        due_total: 8,
+        due_remaining: 5,
+        overdue_count: 1,
+        unfinished_count: 2,
+        again_ready_count: 1,
+        weak_old_count: 0,
+        new_available_count: 0,
+        form_recall_enabled: true,
+        last_item_label: 'ephemeral',
+      },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Resume session' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
+
+    expect(screen.getByText('Continue: ephemeral')).toBeDefined();
+    expect(onContinueDailySession).toHaveBeenCalled();
+    expect(onPauseDailySession).toHaveBeenCalled();
+  });
+
+  it('persists the opt-in form recall toggle through shared settings', async () => {
+    const onToggleFormRecall = vi.fn();
+    await renderHub({
+      onToggleFormRecall,
+      dailyPlan: {
+        session_id: null,
+        status: 'new',
+        timezone: 'America/Winnipeg',
+        budget_minutes: 10,
+        estimated_minutes: 10,
+        budget_task_count: 8,
+        completed_budget_count: 0,
+        due_total: 19,
+        due_remaining: 19,
+        overdue_count: 4,
+        unfinished_count: 0,
+        again_ready_count: 2,
+        weak_old_count: 1,
+        new_available_count: 3,
+        form_recall_enabled: false,
+      },
+    });
+
+    fireEvent.click(screen.getAllByRole('switch')[0]);
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('set_setting', {
+        key: 'learning.policy.form_recall_enabled',
+        value: JSON.stringify(true),
+      })
+    );
+    expect(onToggleFormRecall).toHaveBeenCalledWith(true);
   });
 });
