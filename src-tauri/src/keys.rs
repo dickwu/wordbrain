@@ -25,11 +25,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-#[cfg(any(
-    not(target_os = "macos"),
-    all(target_os = "macos", debug_assertions),
-    test
-))]
 use sha1::{Digest, Sha1};
 use tauri::{AppHandle, Manager};
 #[cfg(not(target_os = "macos"))]
@@ -249,11 +244,9 @@ fn snapshot_path_for_data_dir(app_dir: &Path) -> PathBuf {
     app_dir.join("wordbrain.stronghold")
 }
 
-#[cfg(any(
-    not(target_os = "macos"),
-    all(target_os = "macos", debug_assertions),
-    test
-))]
+// Only the macOS Keychain module calls this in production, but it is also
+// compiled under cfg(test) so the hashing logic is unit-tested on every OS.
+#[cfg(any(target_os = "macos", test))]
 fn path_hash(path: &Path) -> String {
     let mut hasher = Sha1::new();
     hasher.update(path.to_string_lossy().as_bytes());
