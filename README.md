@@ -20,14 +20,7 @@ The cask lives in [`dickwu/homebrew-tap`](https://github.com/dickwu/homebrew-tap
 latest universal `.dmg` into `/Applications/WordBrain.app`, and updates land automatically every
 time you run `brew upgrade wordbrain`.
 
-> **First launch on macOS** — the build is not Apple-notarized yet, so Gatekeeper quarantines the
-> bundle. After install (or upgrade), clear the quarantine attribute once:
->
-> ```bash
-> sudo xattr -d com.apple.quarantine /Applications/WordBrain.app/
-> ```
->
-> Then open WordBrain normally. Notarization will be wired up in a future release.
+Starting with v0.3.1, macOS releases are signed with a Developer ID and notarized by Apple.
 
 ### Direct download
 
@@ -38,7 +31,7 @@ Pick your platform from the
 - **Windows**: `.msi` installer (x86_64)
 - **Linux**: `.deb` package or portable `.AppImage` (x86_64)
 
-macOS releases include signed updater artifacts and `latest.json` for in-app updates. Windows
+macOS releases include Developer ID-signed and notarized apps, signed updater artifacts and `latest.json` for in-app updates. Windows
 and Linux releases provide standalone installers.
 
 ### Build from source
@@ -160,8 +153,9 @@ One-time prerequisites (maintainers only):
 
 - `TAURI_SIGNING_PRIVATE_KEY` + `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` secrets for updater signing.
 - `HOMEBREW_TAP_TOKEN` fine-grained PAT with `Contents: read/write` on the tap repo.
-- Optional: Apple notarization secrets (`APPLE_CERTIFICATE`, `APPLE_ID`, `APPLE_TEAM_ID`,
-  `APPLE_PASSWORD`) to drop the Gatekeeper warning on macOS.
+- Required for macOS releases: Apple Developer ID signing and notarization secrets
+  (`APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`,
+  `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_P8`).
 
 ## License
 

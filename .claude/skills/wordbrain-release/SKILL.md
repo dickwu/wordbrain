@@ -15,9 +15,7 @@ description: >
   Also covers the post-release symptoms: `brew install` failing with
   "undefined method 'license' for Cask" (cask DSL has no `license`
   stanza), the auto-updater failing with `None of the fallback platforms
-  […] were found` (Tauri queries `darwin-aarch64`, not `darwin-universal`),
-  and the Gatekeeper "WordBrain is damaged" prompt on un-notarized
-  installs (xattr quarantine workaround).
+  […] were found` (Tauri queries `darwin-aarch64`, not `darwin-universal`).
   Always prefer this skill over running publish.sh from memory — the
   pipeline has subtle traps documented below.
 ---
@@ -50,7 +48,7 @@ plus an auto-updated Homebrew cask in ~10–15 minutes when nothing is broken.
 | `TAURI_SIGNING_PRIVATE_KEY`          | Signs `latest.json` artifacts so the updater verifies them                                                                                      | **Raw text content of `.omc/updater/wordbrain.key`** — including the leading `untrusted comment: …` line. **NOT** base64-encoded. The publish.sh header used to say "store base64" but that's wrong; Tauri's signer parses the raw minisign format and rejects base64 with `Missing comment in secret key`.                                                                                          |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Password for the encrypted key (or empty string)                                                                                                | If you generated with `bunx tauri signer generate -w …` and accepted the empty password, set this secret to an empty string explicitly — leaving it unset behaves differently than setting it to `""`.                                                                                                                                                                                               |
 | `HOMEBREW_TAP_TOKEN`                 | PAT used by `homebrew.yml` to push to the tap repo                                                                                              | Fine-grained PAT scoped to `dickwu/homebrew-tap` only, **Contents: Read and write**.                                                                                                                                                                                                                                                                                                                 |
-| `APPLE_*` (optional)                 | macOS notarization (`APPLE_CERTIFICATE`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_SIGNING_IDENTITY`, `APPLE_CERTIFICATE_PASSWORD`) | Skips the Gatekeeper warning. Without these the build still succeeds but users see a "downloaded from Internet" prompt. **Do NOT** wire empty `APPLE_*` env vars into `release.yml` — Tauri's signer treats empty strings as "try to use the keychain" and fails with `failed to import keychain certificate`. Either set the secrets to real values or omit the env block entirely (current state). |
+| `APPLE_*` (required)                 | macOS Developer ID signing and notarization (`APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_TEAM_ID`, `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_P8`) | The release workflow refuses to ship an unsigned macOS build if any are missing. Sign only with `Developer ID Application: PEILIN WU (576B5B7T4U)` using the temporary keychain under `RUNNER_TEMP`; restore the original keychain search list afterward. |
 
 ### Quick path: bootstrapping `HOMEBREW_TAP_TOKEN`
 
@@ -492,25 +490,17 @@ verify via the API path (`gh release download v<x.y.z> --pattern latest.json
 Prevention: `pairs` should always include `darwin-aarch64` + `darwin-x86_64`.
 Treat `darwin-universal` as a documented alias, not the primary entry.
 
-### 15. macOS install via Homebrew is quarantined by Gatekeeper
+### 15. Verifying macOS signing and notarization
 
-Without Apple notarization (`APPLE_*` secrets unwired — see secrets table
-above), the brew-installed `WordBrain.app` carries `com.apple.quarantine`
-xattr and macOS refuses to launch it ("WordBrain is damaged and can't be
-opened" or a Gatekeeper prompt).
+Starting with v0.3.1, macOS releases are signed with Developer ID
+(`Developer ID Application: PEILIN WU (576B5B7T4U)`) and notarized by Apple.
+Users who install from the DMG or Homebrew can open WordBrain normally.
 
-Workaround documented in `README.md`:
-
-```bash
-sudo xattr -d com.apple.quarantine /Applications/WordBrain.app/
-```
-
-This is per-install, so users have to repeat it after every
-`brew upgrade wordbrain` until notarization lands. Resolving this for
-real means wiring `APPLE_CERTIFICATE`, `APPLE_ID`, `APPLE_PASSWORD`,
-`APPLE_TEAM_ID`, `APPLE_SIGNING_IDENTITY`, `APPLE_CERTIFICATE_PASSWORD`
-secrets and re-adding the `APPLE_*` env block to `release.yml`'s
-`Build & bundle` step (see trap #6's note about empty-string traps).
+If a user sees a Gatekeeper warning, check that they are running v0.3.1 or
+later, then verify the release DMG and app with
+`codesign --verify --deep --strict --verbose=2`, `xcrun stapler validate`, and
+`spctl` (expect `source=Notarized Developer ID`). If verification fails, fix
+the signing or notarization problem in `release.yml` and publish a new release.
 
 ## Reporting status to the user
 
