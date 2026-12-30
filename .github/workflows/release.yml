@@ -206,7 +206,15 @@ jobs:
           # a codesign wrapper that signs with the temporary keychain.
           TAURI_ARGS: ${{ matrix.args }}
           TAURI_BUNDLES: ${{ matrix.bundles }}
-        run: bun run tauri build $TAURI_ARGS --bundles $TAURI_BUNDLES -- --locked
+        run: |
+          # Make sure the codesign wrapper that targets the temporary keychain is
+          # first on PATH for this step, regardless of how PATH was assembled.
+          if [ "$RUNNER_OS" = "macOS" ] && [ -n "${WORDBRAIN_SIGN_KEYCHAIN:-}" ]; then
+            export PATH="$RUNNER_TEMP/wordbrain-devid-signing/bin:$PATH"
+            echo "codesign resolves to: $(command -v codesign)"
+            ls -l "$RUNNER_TEMP/wordbrain-devid-signing/bin/codesign"
+          fi
+          bun run tauri build $TAURI_ARGS --bundles $TAURI_BUNDLES -- --locked
 
       - name: Notarize and staple the disk image, then verify signing
         if: runner.os == 'macOS'
