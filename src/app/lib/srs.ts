@@ -7,6 +7,7 @@ import {
   fsrs as buildFsrs,
   Rating,
   State,
+  dateDiffInDays,
   type Card,
   type FSRS,
   type FSRSParameters,
@@ -15,7 +16,8 @@ import {
 
 export type SrsRating = 'again' | 'hard' | 'good' | 'easy';
 export type CardKind = 'meaning_recall' | 'form_recall';
-export type SrsCardState = State.New | State.Learning | State.Review | State.Relearning;
+export type SrsCardState =
+  typeof State.New | typeof State.Learning | typeof State.Review | typeof State.Relearning;
 
 /** Integer codes the Rust `srs_review_log.rating` column stores. */
 export const RATING_CODE: Record<SrsRating, number> = {
@@ -118,7 +120,6 @@ export function cardFromPersisted(row: PersistedCard, referenceMs?: number): Car
     state: row.state ?? State.Review,
     stability: row.stability,
     difficulty: row.difficulty,
-    elapsed_days: row.elapsed_days,
     scheduled_days: row.scheduled_days,
     learning_steps: row.learning_steps ?? 0,
     reps: row.reps,
@@ -128,13 +129,27 @@ export function cardFromPersisted(row: PersistedCard, referenceMs?: number): Car
   };
 }
 
+/**
+ * Days elapsed since the previous review, as ts-fsrs v5 stored them on
+ * `Card.elapsed_days`: UTC calendar days between the pre-review
+ * `last_review` and the review time, or 0 for New cards / cards without a
+ * previous review. ts-fsrs v6 removed the field from `Card`, but the Rust
+ * schema still persists it, so we recompute it from the pre-review snapshot.
+ */
+export function elapsedDaysAtReview(preReview: Card, now: Date): number {
+  if (preReview.state !== State.New && preReview.last_review) {
+    return dateDiffInDays(preReview.last_review, now);
+  }
+  return 0;
+}
+
 /** Flatten a ts-fsrs `Card` back into the serialisable update payload. */
-export function updateFromCard(card: Card): SchedulingUpdate {
+export function updateFromCard(card: Card, elapsedDays: number): SchedulingUpdate {
   return {
     state: card.state,
     stability: card.stability,
     difficulty: card.difficulty,
-    elapsed_days: Math.round(card.elapsed_days),
+    elapsed_days: Math.round(elapsedDays),
     scheduled_days: Math.round(card.scheduled_days),
     learning_steps: card.learning_steps,
     reps: card.reps,
@@ -169,22 +184,24 @@ export function schedule(
 ): SchedulingUpdate {
   const card = cardFromPersisted(persisted, nowMs);
   const now = new Date(nowMs);
+  const elapsedDays = elapsedDaysAtReview(card, now);
   const result = scheduler(parseSchedulerParams(persisted.params_json)).next(
     card,
     now,
     RATING_ENUM[rating]
   );
-  return updateFromCard(result.card);
+  return updateFromCard(result.card, elapsedDays);
 }
 
 export function previewSchedule(persisted: PersistedCard, nowMs: number): RatingPreview {
   const card = cardFromPersisted(persisted, nowMs);
   const now = new Date(nowMs);
+  const elapsedDays = elapsedDaysAtReview(card, now);
   const preview = scheduler(parseSchedulerParams(persisted.params_json)).repeat(card, now);
   return {
-    again: updateFromCard(preview[Rating.Again].card),
-    hard: updateFromCard(preview[Rating.Hard].card),
-    good: updateFromCard(preview[Rating.Good].card),
-    easy: updateFromCard(preview[Rating.Easy].card),
+    again: updateFromCard(preview[Rating.Again].card, elapsedDays),
+    hard: updateFromCard(preview[Rating.Hard].card, elapsedDays),
+    good: updateFromCard(preview[Rating.Good].card, elapsedDays),
+    easy: updateFromCard(preview[Rating.Easy].card, elapsedDays),
   };
 }
