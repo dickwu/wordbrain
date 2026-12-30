@@ -337,7 +337,6 @@ describe('useDailyLearning', () => {
         session_id: 'sess-1',
         item_id: 'item-1',
         outcome: 'unanswered',
-        rating: null,
       })
     );
 
