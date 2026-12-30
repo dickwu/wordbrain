@@ -20,6 +20,7 @@ bun run tauri:dev        # Full Tauri app in dev (adds --features dev-connector 
 bun run tauri build      # Production bundles (bundle targets: "all" + updater artifacts)
 bun run test             # Vitest run (single test: bunx vitest run -t "<name>")
 bun run test:watch       # Vitest watch
+bun run lint             # oxlint (config: .oxlintrc.json)
 bun run format           # Prettier write
 bun run format:check     # Prettier check
 ```

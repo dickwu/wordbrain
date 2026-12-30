@@ -23,7 +23,6 @@ import {
   type LearningPlanItem,
   type LearningSessionPlan,
   type PersistedCard,
-  type RatingPreview,
   type RecordPracticeAttemptInput,
   type SubmitReviewInput,
 } from '@/app/lib/learning-ipc';

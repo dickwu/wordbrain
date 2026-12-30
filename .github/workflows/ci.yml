@@ -46,6 +46,9 @@ jobs:
       - name: Prettier check
         run: bun run format:check
 
+      - name: Lint (oxlint)
+        run: bun run lint
+
       - name: Vitest
         run: bun run test
 

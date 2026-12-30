@@ -23,7 +23,6 @@ vi.mock('antd', async () => {
   };
   const NativeSelect = ({ value, disabled, placeholder, options, onChange }: SelectProps) => (
     <select
-      role="combobox"
       data-testid="cloze-select"
       value={value ?? ''}
       disabled={disabled}
@@ -139,7 +138,7 @@ describe('StoryView', () => {
     await waitFor(() => {
       const call = firstGenerateStoryCall();
       expect(call?.[1]).toMatchObject({ wordIds: [1, 2] });
-      expect((call?.[1] as { operationId: string }).operationId).toMatch(/^story-generation-/);
+      expect((call![1] as { operationId: string }).operationId).toMatch(/^story-generation-/);
     });
 
     // Wait for the generated story prose so we know the selects are mounted.
@@ -268,7 +267,7 @@ describe('StoryView', () => {
       throw new Error(`unexpected cmd ${cmd}`);
     });
 
-    const firstRender = await renderStory();
+    await renderStory();
     fireEvent.click(await screen.findByText(/Generate story/i));
 
     await waitFor(() => expect(screen.getByText(/appeared/)).toBeDefined());
@@ -368,7 +367,7 @@ describe('StoryView', () => {
     await waitFor(() => {
       const call = firstGenerateStoryCall();
       expect(call?.[1]).toMatchObject({ wordIds: [1] });
-      expect((call?.[1] as { operationId: string }).operationId).toMatch(/^story-generation-/);
+      expect((call![1] as { operationId: string }).operationId).toMatch(/^story-generation-/);
     });
   });
 
@@ -408,7 +407,7 @@ describe('StoryView', () => {
     await waitFor(() => {
       const call = firstGenerateStoryCall();
       expect(call?.[1]).toMatchObject({ wordIds: [1] });
-      expect((call?.[1] as { operationId: string }).operationId).toMatch(/^story-generation-/);
+      expect((call![1] as { operationId: string }).operationId).toMatch(/^story-generation-/);
     });
   });
 
@@ -751,7 +750,7 @@ describe('StoryView', () => {
     await waitFor(() => {
       const call = invokeMock.mock.calls.find((c) => c[0] === 'submit_story_answer');
       expect(call?.[1]).toMatchObject({ input: { picked: 'alpha', correct: true } });
-      const input = (call?.[1] as { input: { attempt_id: string; operation_id: string } }).input;
+      const input = (call![1] as { input: { attempt_id: string; operation_id: string } }).input;
       expect(input.attempt_id).not.toBe('story-attempt-old');
       expect(input.operation_id).not.toBe('story-op-old');
     });

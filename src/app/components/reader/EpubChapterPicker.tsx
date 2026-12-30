@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { List, Button, Drawer, Progress, Space, Tag, Typography } from 'antd';
 import { BookOutlined, ReadOutlined } from '@ant-design/icons';
 import { isKnownNameToken, isLemmaKnown, useWordStore } from '@/app/stores/wordStore';

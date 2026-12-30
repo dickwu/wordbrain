@@ -27,7 +27,7 @@ import { SynonymSpanExtension } from './SynonymSpanExtension';
 import { WritingFeedbackPanel } from './WritingFeedbackPanel';
 import { diffWords } from './diff';
 
-const { Title, Text } = Typography;
+const { Text } = Typography;
 
 const WINDOW_DAYS_DEFAULT = 14;
 const SIDEBAR_LIMIT = 50;

@@ -135,7 +135,7 @@ export async function runClaude(opts: ClaudeRunOptions): Promise<ClaudeRunResult
   const start = Date.now();
   const proc = Bun.spawn([CLAUDE_BIN, ...args], {
     cwd,
-    env: { ...process.env, ...(opts.env ?? {}) },
+    env: { ...process.env, ...opts.env },
     stdin: 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',

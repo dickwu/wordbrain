@@ -119,6 +119,7 @@ bun install              # install JS deps (Bun only — no npm/yarn)
 bun run dev              # Next.js dev server on :3000
 bun run tauri dev        # full Tauri desktop session
 bun run tauri build      # production build (dmg/msi/AppImage)
+bun run lint             # oxlint
 bun run format           # prettier write
 bun run test             # vitest unit + component tests
 ```

@@ -55,6 +55,26 @@ export function WordsView({ onSwitchToReader, onDrillLemma }: WordsViewProps) {
     stateFilter !== 'all' || sources.length > 0 || debouncedSearch.trim().length > 0;
 
   // Keyboard shortcuts scoped to the Words view.
+  const requestBulkUnmark = () => {
+    const lemmas = Array.from(selection);
+    if (lemmas.length === 0) return;
+    modal.confirm({
+      title: `Unmark ${lemmas.length} word${lemmas.length === 1 ? '' : 's'}?`,
+      content: 'They will need to be marked known again from the reader or by re-seeding.',
+      okButtonProps: { danger: true },
+      okText: 'Unmark',
+      onOk: async () => {
+        try {
+          await bulkUnmarkMut.mutateAsync(lemmas);
+          setSelection(new Set());
+          message.success(`Unmarked ${lemmas.length} word${lemmas.length === 1 ? '' : 's'}`);
+        } catch (err) {
+          message.error(`Bulk unmark failed: ${err}`);
+        }
+      },
+    });
+  };
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tgt = e.target as HTMLElement | null;
@@ -81,26 +101,6 @@ export function WordsView({ onSwitchToReader, onDrillLemma }: WordsViewProps) {
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selection, searchPrefix]);
-
-  const requestBulkUnmark = () => {
-    const lemmas = Array.from(selection);
-    if (lemmas.length === 0) return;
-    modal.confirm({
-      title: `Unmark ${lemmas.length} word${lemmas.length === 1 ? '' : 's'}?`,
-      content: 'They will need to be marked known again from the reader or by re-seeding.',
-      okButtonProps: { danger: true },
-      okText: 'Unmark',
-      onOk: async () => {
-        try {
-          await bulkUnmarkMut.mutateAsync(lemmas);
-          setSelection(new Set());
-          message.success(`Unmarked ${lemmas.length} word${lemmas.length === 1 ? '' : 's'}`);
-        } catch (err) {
-          message.error(`Bulk unmark failed: ${err}`);
-        }
-      },
-    });
-  };
 
   const onAdd = async (lemma: string) => {
     try {
