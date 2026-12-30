@@ -106,10 +106,12 @@ jobs:
           # Do not hand APPLE_CERTIFICATE to Tauri: its bundler creates its own
           # keychain in ~/Library/Keychains and appends it to the user keychain
           # search list for the whole build. Instead import the certificate into a
-          # temporary keychain under RUNNER_TEMP that is never added to the search
-          # list, and put a codesign wrapper first on PATH that passes
-          # --keychain <that keychain>. codesign from a headless session hangs when
-          # it has to look the identity up in the login keychain.
+          # temporary keychain under RUNNER_TEMP. A codesign wrapper that passed
+          # --keychain <that keychain> still failed with "no identity found" on the
+          # GitHub-hosted runner, so the temporary keychain is added to the user
+          # keychain search list for the build. The original list is restored by a
+          # trap when the build step exits and again by the cleanup step, even on
+          # failure.
           expected_identity="Developer ID Application: PEILIN WU (576B5B7T4U)"
           for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
             APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_P8; do
@@ -129,7 +131,7 @@ jobs:
 
           dir="$RUNNER_TEMP/wordbrain-devid-signing"
           rm -rf "$dir"
-          mkdir -p "$dir/bin"
+          mkdir -p "$dir"
           chmod 700 "$dir"
           kc="$dir/wordbrain-ci-signing.keychain-db"
           kcpass="$(openssl rand -hex 24)"
@@ -160,39 +162,33 @@ jobs:
           key="$dir/AuthKey_notarization.p8"
           ( umask 077 && printf '%s\n' "$APPLE_API_KEY_P8" > "$key" )
 
-          cat > "$dir/bin/codesign" <<'WRAP'
-          #!/bin/bash
-          # Added by the release workflow: sign with the job's temporary keychain.
-          for a in "$@"; do
-            if [ "$a" = "--keychain" ]; then
-              exec /usr/bin/codesign "$@"
-            fi
-          done
-          if [ -n "${WORDBRAIN_SIGN_KEYCHAIN:-}" ]; then
-            exec /usr/bin/codesign --keychain "$WORDBRAIN_SIGN_KEYCHAIN" "$@"
-          fi
-          exec /usr/bin/codesign "$@"
-          WRAP
-          # The heredoc body keeps the YAML block indentation; drop it so the shebang is valid.
-          sed -i '' -E 's/^[[:space:]]+//' "$dir/bin/codesign"
-          chmod 755 "$dir/bin/codesign"
-          head -n 1 "$dir/bin/codesign" | grep -qx '#!/bin/bash'
+          # codesign looks identities up through the user keychain search list, so
+          # put the temporary keychain on it for the build. The build step restores
+          # the saved original list on exit (trap), and so does the cleanup step.
+          originals=()
+          while IFS= read -r line; do
+            k="${line#"${line%%[![:space:]]*}"}"
+            k="${k%\"}"
+            k="${k#\"}"
+            [ -n "$k" ] && originals+=("$k")
+          done < "$before"
+          security list-keychains -d user -s "$kc" "${originals[@]}"
 
-          echo "$dir/bin" >> "$GITHUB_PATH"
           {
-            echo "WORDBRAIN_SIGN_KEYCHAIN=$kc"
             echo "APPLE_SIGNING_IDENTITY=$identity"
             echo "APPLE_TEAM_ID=$APPLE_TEAM_ID"
             echo "APPLE_API_KEY=$APPLE_API_KEY"
             echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
             echo "APPLE_API_KEY_PATH=$key"
           } >> "$GITHUB_ENV"
-          # APPLE_CERTIFICATE is deliberately not exported: Tauri must sign through the wrapper.
+          # APPLE_CERTIFICATE is deliberately not exported: Tauri must not create its own keychain.
 
-          echo "User keychain search list after preparing the temporary keychain:"
+          echo "User keychain search list for the build:"
           security list-keychains -d user
-          if ! diff "$before" <(security list-keychains -d user); then
-            echo "::error::The user keychain search list changed while preparing the temporary keychain."
+          echo "Identities visible through the search list:"
+          security find-identity -v -p codesigning
+          if ! security find-identity -v -p codesigning | grep -qF "$identity"; then
+            echo "::error::$identity is not visible through the user keychain search list."
             exit 1
           fi
 
@@ -202,17 +198,38 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # On macOS, "Prepare Developer ID signing in a temporary keychain"
-          # exports the signing identity, team id and notarization API key, plus
-          # a codesign wrapper that signs with the temporary keychain.
+          # exports the signing identity, team id and notarization API key, and
+          # puts the temporary signing keychain on the user keychain search list.
           TAURI_ARGS: ${{ matrix.args }}
           TAURI_BUNDLES: ${{ matrix.bundles }}
         run: |
-          # Make sure the codesign wrapper that targets the temporary keychain is
-          # first on PATH for this step, regardless of how PATH was assembled.
-          if [ "$RUNNER_OS" = "macOS" ] && [ -n "${WORDBRAIN_SIGN_KEYCHAIN:-}" ]; then
-            export PATH="$RUNNER_TEMP/wordbrain-devid-signing/bin:$PATH"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            # Put the original user keychain search list back when this step
+            # exits, whether the build succeeds or fails.
+            restore_keychains() {
+              status=$?
+              before="$RUNNER_TEMP/wordbrain-keychain-search-list-before.txt"
+              if [ -f "$before" ]; then
+                restore=()
+                while IFS= read -r line; do
+                  k="${line#"${line%%[![:space:]]*}"}"
+                  k="${k%\"}"
+                  k="${k#\"}"
+                  [ -n "$k" ] && restore+=("$k")
+                done < "$before"
+                if [ "${#restore[@]}" -gt 0 ]; then
+                  security list-keychains -d user -s "${restore[@]}"
+                fi
+                echo "User keychain search list after the build:"
+                security list-keychains -d user
+                diff "$before" <(security list-keychains -d user) \
+                    && echo "Original user keychain search list restored."
+              fi
+              exit "$status"
+            }
+            trap restore_keychains EXIT
             echo "codesign resolves to: $(command -v codesign)"
-            ls -l "$RUNNER_TEMP/wordbrain-devid-signing/bin/codesign"
+            security list-keychains -d user
           fi
           bun run tauri build $TAURI_ARGS --bundles $TAURI_BUNDLES -- --locked
 
