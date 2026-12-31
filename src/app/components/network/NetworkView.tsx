@@ -187,7 +187,7 @@ export function NetworkView({ refreshKey = 0, onOpenMaterial }: NetworkViewProps
             edges={visibleEdges}
             selectedLemma={activeLemma}
             onPickLemma={setActiveLemma}
-            onLayoutStop={(ms) => setLayoutMs(ms)}
+            onLayoutStop={setLayoutMs}
             effectiveTheme={effectiveTheme}
             style={{ width: '100%', height: '100%', minHeight: 520 }}
           />
