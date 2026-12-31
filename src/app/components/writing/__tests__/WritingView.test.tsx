@@ -165,6 +165,31 @@ describe('WritingView', () => {
     expect(inputs[1].operation_id).not.toBe(inputs[0].operation_id);
   });
 
+  it('reopens pending feedback when the target has left the practice queue', async () => {
+    let queue = words;
+    invokeMock.mockImplementation(
+      async (cmd: string, { input } = {} as { input: SubmitWritingInput }) => {
+        if (cmd === 'recent_practice_words') return queue;
+        return { ...input, status: 'pending_feedback', material_id: 42, new_usage_count: 1 };
+      }
+    );
+    const view = await renderWriting();
+    await activeEditor('trepidation');
+    fireEvent.click(screen.getByText('Submit for grading'));
+    await screen.findByText('Saved awaiting feedback');
+    view.unmount();
+    queue = [];
+    await renderWriting();
+    fireEvent.click(await screen.findByText('Retry feedback'));
+    await waitFor(() =>
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'submit_writing')).toHaveLength(2)
+    );
+    const inputs = invokeMock.mock.calls
+      .filter(([cmd]) => cmd === 'submit_writing')
+      .map(([, arg]) => arg.input);
+    expect(inputs[1]).toEqual(inputs[0]);
+  });
+
   it('lists practice words from the IPC and shows practice evidence counts', async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'recent_practice_words') {

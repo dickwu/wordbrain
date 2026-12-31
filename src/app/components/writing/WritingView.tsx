@@ -18,7 +18,6 @@ import {
   isTauri,
   recentPracticeWordsIpc,
   submitWriting,
-  type RecentWordIpc,
   type WritingFeedbackIpc,
 } from '@/app/lib/ipc';
 import { useUsageStore } from '@/app/stores/usageStore';
@@ -50,6 +49,38 @@ interface WritingDraftState {
   feedback?: WritingFeedbackIpc | null;
 }
 
+interface WritingTarget {
+  id: number;
+  lemma: string;
+  usageCount: number | null;
+  recovered?: boolean;
+}
+
+// Retry must stay reachable even if usage changed the sort order or the word
+// left the learning set. Only inspect drafts belonging to this database.
+function recoverTargets(queue: WritingTarget[]): WritingTarget[] {
+  const recovered: WritingTarget[] = [];
+  const prefix = recoveryStorageKey(WRITING_DRAFT_STORAGE_PREFIX);
+  try {
+    for (const key of Object.keys(window.localStorage)) {
+      if (!key.startsWith(prefix)) continue;
+      const id = Number(key.slice(prefix.length));
+      if (!Number.isSafeInteger(id) || queue.some((row) => row.id === id)) continue;
+      const draft = readWritingDraft(id);
+      if (!draft?.lemma || (!draft.pending && !draft.feedback)) continue;
+      recovered.push({
+        id,
+        lemma: draft.lemma,
+        usageCount: draft.feedback?.new_usage_count ?? null,
+        recovered: true,
+      });
+    }
+  } catch {
+    // Keep the normal practice queue available if storage access is disabled.
+  }
+  return [...recovered, ...queue];
+}
+
 interface WritingViewProps {
   /** Optional override of the recent-words window (default 14d). */
   windowDays?: number;
@@ -58,14 +89,14 @@ interface WritingViewProps {
 export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewProps) {
   const { message } = AntApp.useApp();
   const { token } = theme.useToken();
-  const [recent, setRecent] = useState<RecentWordIpc[]>([]);
+  const [recent, setRecent] = useState<WritingTarget[]>([]);
   const [loading, setLoading] = useState(false);
   const [activeIdx, setActiveIdx] = useState<number>(0);
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<WritingFeedbackIpc | null>(null);
   const [pendingSubmission, setPendingSubmission] = useState<FrozenWritingSubmission | null>(null);
   const [wordLookup, setWordLookup] = useState<WordHighlightClickPayload | null>(null);
-  const activeWordRef = useRef<RecentWordIpc | null>(null);
+  const activeWordRef = useRef<WritingTarget | null>(null);
   const version = useWordStore((s) => s.version);
 
   const fetchRecent = useCallback(async () => {
@@ -75,10 +106,12 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
     }
     setLoading(true);
     try {
-      const rows = await recentPracticeWordsIpc(windowDays, SIDEBAR_LIMIT);
+      const rows = recoverTargets(await recentPracticeWordsIpc(windowDays, SIDEBAR_LIMIT));
       setRecent(rows);
       setActiveIdx((idx) => (idx >= rows.length ? 0 : idx));
     } catch (err) {
+      setRecent(recoverTargets([]));
+      setActiveIdx(0);
       message.error(`Practice words failed: ${err}`);
     } finally {
       setLoading(false);
@@ -228,7 +261,7 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
         usage_verdict: 'ambiguous',
         usage_explanation: '(dev mode — Tauri shell required for AI grading)',
         synonym_spans: [],
-        new_usage_count: activeWord.usageCount + 1,
+        new_usage_count: (activeWord.usageCount ?? 0) + 1,
       };
       setPendingSubmission(null);
       setFeedback(out);
@@ -267,15 +300,14 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
         }
       }
       if (out.status === 'completed') {
-        const confirmedUsageCount = Math.max(activeWord.usageCount, out.new_usage_count);
+        const confirmedUsageCount = Math.max(activeWord.usageCount ?? 0, out.new_usage_count);
         useUsageStore.getState().setUsage(activeWord.id, confirmedUsageCount);
         setRecent((rows) =>
           rows.map((row) =>
             row.id === activeWord.id
               ? {
                   ...row,
-                  usageCount: Math.max(row.usageCount, confirmedUsageCount),
-                  level: Math.min(10, Math.max(0, Math.max(row.usageCount, confirmedUsageCount))),
+                  usageCount: Math.max(row.usageCount ?? 0, confirmedUsageCount),
                 }
               : row
           )
@@ -388,7 +420,9 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
               <Space size={8} style={{ marginBottom: 8 }}>
                 <Text strong>Target:</Text>
                 <Tag color="blue">{activeWord.lemma}</Tag>
-                <Tag>{practiceCountLabel(activeWord.usageCount)}</Tag>
+                {activeWord.usageCount !== null && (
+                  <Tag>{practiceCountLabel(activeWord.usageCount)}</Tag>
+                )}
               </Space>
               <div style={{ position: 'relative' }} onDoubleClick={openSelectedWord}>
                 <EditorContent
@@ -520,7 +554,7 @@ function SidebarRow({
   active,
   onClick,
 }: {
-  row: RecentWordIpc;
+  row: WritingTarget;
   active: boolean;
   onClick: () => void;
 }) {
@@ -549,7 +583,11 @@ function SidebarRow({
       }}
     >
       <span style={{ fontWeight: active ? 600 : 400 }}>{row.lemma}</span>
-      <Tag style={{ marginRight: 0 }}>{practiceCountLabel(row.usageCount)}</Tag>
+      <Tag style={{ marginRight: 0 }}>
+        {row.recovered || row.usageCount === null
+          ? 'Recovered'
+          : practiceCountLabel(row.usageCount)}
+      </Tag>
     </div>
   );
 }
