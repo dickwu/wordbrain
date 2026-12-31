@@ -1,12 +1,10 @@
-//! Tauri IPC for the learning-loop telemetry surface.
-//!
-//! - `register_word_use(word_id, surface)` — atomic +1 on `words.usage_count`,
-//!   appends to `word_usage_log`, returns the new counter value.
-//! - `recent_practice_words(window_days, limit)` — feed for the Story /
-//!   Writing sidebars (level-asc, recency-desc, default 14d / 50 rows).
+//! Learning words for Story and Writing, ordered by least practice first.
+//! Submission transactions own all usage writes.
 
 use crate::db;
 
+/// Legacy IPC for older clients only. Story and Writing submissions already
+/// record usage atomically, so calling this too would count the attempt twice.
 #[tauri::command]
 pub async fn register_word_use(word_id: i64, surface: String) -> Result<u32, String> {
     db::usage::register_word_use(word_id, &surface)
@@ -16,12 +14,10 @@ pub async fn register_word_use(word_id: i64, surface: String) -> Result<u32, Str
 
 #[tauri::command]
 pub async fn recent_practice_words(
-    window_days: u32,
-    limit: u32,
+    limit: Option<u32>,
 ) -> Result<Vec<db::usage::RecentWord>, String> {
-    let window = if window_days == 0 { 14 } else { window_days };
-    let cap = if limit == 0 { 50 } else { limit };
-    db::usage::recent_practice_words(window, cap)
+    let cap = limit.filter(|n| *n > 0).unwrap_or(50);
+    db::usage::recent_practice_words(cap)
         .await
         .map_err(|e| format!("recent practice words: {e}"))
 }

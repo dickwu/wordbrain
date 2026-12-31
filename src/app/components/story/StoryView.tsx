@@ -1,5 +1,6 @@
 'use client';
 
+import { EmptyPracticeQueue } from '@/app/components/common/EmptyPracticeQueue';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
@@ -82,7 +83,7 @@ interface StoryViewProps {
 
 /**
  * Story Review surface. Pulls a handful of practice words from
- * `recent_practice_words(14, 5)`, sends them to the AI via `generate_story`
+ * `recent_practice_words(5)`, sends them to the AI via `generate_story`
  * for a coherent paragraph with cloze blanks rendered as inline cloze controls,
  * and persists every answer via `submit_story_answer`. It starts as free cloze;
  * learners can reveal optional choices, which records the answer as assisted.
@@ -101,6 +102,7 @@ export function StoryView({
   const known = useWordStore((s) => s.known);
 
   const [phase, setPhase] = useState<Phase>('loading_seed');
+  const [queueVersion, setQueueVersion] = useState(0);
   const [seed, setSeed] = useState<RecentWordIpc[]>([]);
   const [story, setStory] = useState<StoryMaterialIpc | null>(null);
   const [blanks, setBlanks] = useState<BlankState[]>([]);
@@ -139,7 +141,7 @@ export function StoryView({
       }
       try {
         const [rows, storyHistory] = await Promise.all([
-          recentPracticeWordsIpc(14, 5),
+          recentPracticeWordsIpc(5),
           listStoryHistory(),
         ]);
         if (cancelled) return;
@@ -158,11 +160,11 @@ export function StoryView({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [queueVersion]);
 
   const onGenerate = useCallback(async () => {
     if (seed.length === 0) {
-      message.warning('No recent words to weave into a story yet — read more first.');
+      message.warning('Add a word to Learning from the dictionary first.');
       return;
     }
     if (selectedWordIds.size === 0) {
@@ -472,7 +474,7 @@ export function StoryView({
   if (phase === 'error') {
     return (
       <ViewShell>
-        <Alert type="warning" message={seedError ?? 'Failed to load recent words'} showIcon />
+        <Alert type="warning" message={seedError ?? 'Failed to load practice words'} showIcon />
       </ViewShell>
     );
   }
@@ -494,6 +496,7 @@ export function StoryView({
             generating={generatingNew}
             onToggleWord={onToggleWord}
             onGenerate={onGenerate}
+            onRefresh={() => setQueueVersion((value) => value + 1)}
           />
         </StoryLayout>
       </ViewShell>
@@ -705,20 +708,19 @@ function GenerateCard({
   generating,
   onToggleWord,
   onGenerate,
+  onRefresh,
 }: {
   seed: RecentWordIpc[];
   selectedWordIds: Set<number>;
   generating: boolean;
   onToggleWord: (wordId: number) => void;
   onGenerate: () => void;
+  onRefresh: () => void;
 }) {
   if (seed.length === 0) {
     return (
       <Card>
-        <Empty
-          image={Empty.PRESENTED_IMAGE_SIMPLE}
-          description="No practice words to weave into a story yet. Read or import more text to populate this list."
-        />
+        <EmptyPracticeQueue onRefresh={onRefresh} />
       </Card>
     );
   }

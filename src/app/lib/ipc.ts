@@ -189,10 +189,6 @@ export async function recordMaterialClose(
   });
 }
 
-export async function undoAutoExposure(toUnknown: string[], toLearning: string[]): Promise<void> {
-  return invoke<void>('undo_auto_exposure', { toUnknown, toLearning });
-}
-
 export async function recommendNext(
   targetRatio = 0.035,
   limit = 5
@@ -241,6 +237,7 @@ export async function isInSrs(lemma: string): Promise<boolean> {
   return invoke<boolean>('is_in_srs', { lemma });
 }
 
+/** @deprecated Compatibility IPC. Daily review uses the persisted learning session. */
 export async function listDueSrs(nowOverride?: number): Promise<DueCardIpc[]> {
   return invoke<DueCardIpc[]>('list_due_srs', { nowOverride: nowOverride ?? null });
 }
@@ -249,6 +246,7 @@ export async function countDueSrs(nowOverride?: number): Promise<number> {
   return invoke<number>('count_due_srs', { nowOverride: nowOverride ?? null });
 }
 
+/** @deprecated Compatibility IPC. Use submitLearningReview for session items. */
 export async function applySrsRating(
   lemma: string,
   rating: number,
@@ -375,12 +373,7 @@ export async function clusterForWord(
 
 // ---------------------------------------------------------------------------
 // Learning-loop telemetry — mirrors `src-tauri/src/commands/usage.rs`.
-// Both surfaces (Story Review + Writing Train) call `registerWordUseIpc` on
-// every "use" event; the result is the post-increment `usage_count` value
-// (cap to derive level 0–10 in the UI).
-// ---------------------------------------------------------------------------
-
-export type UsageSurface = 'story_review' | 'writing_train';
+// Story and Writing record usage inside the submission transactions.
 
 export interface RecentWordIpc {
   id: number;
@@ -391,15 +384,8 @@ export interface RecentWordIpc {
   state: WordState;
 }
 
-export async function registerWordUseIpc(wordId: number, surface: UsageSurface): Promise<number> {
-  return invoke<number>('register_word_use', { wordId, surface });
-}
-
-export async function recentPracticeWordsIpc(
-  windowDays: number,
-  limit: number
-): Promise<RecentWordIpc[]> {
-  return invoke<RecentWordIpc[]>('recent_practice_words', { windowDays, limit });
+export async function recentPracticeWordsIpc(limit: number): Promise<RecentWordIpc[]> {
+  return invoke<RecentWordIpc[]>('recent_practice_words', { limit });
 }
 
 // ---------------------------------------------------------------------------

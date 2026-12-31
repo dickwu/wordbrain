@@ -90,6 +90,7 @@ function ReadyHome() {
   // v0.3 Fri-night: learning-first repositioning — default landing is the Learning
   // view, not the Reader. See ~/.gstack/projects/dickwu-wordbrain/.../design-*.md.
   const [view, setView] = useState<ViewId>('learning');
+  const [selectionLemma, setSelectionLemma] = useState<string | null>(null);
   const [wordDrawerLemma, setWordDrawerLemma] = useState<string | null>(null);
   const [storyToOpen, setStoryToOpen] = useState<number | null>(null);
   const [libraryRefresh, setLibraryRefresh] = useState(0);
@@ -168,7 +169,7 @@ function ReadyHome() {
     (async () => {
       if (!isTauri()) return;
       try {
-        const rows = await recentPracticeWordsIpc(14, 50);
+        const rows = await recentPracticeWordsIpc(50);
         if (cancelled || rows.length === 0) {
           setWritingHint(null);
           return;
@@ -388,11 +389,9 @@ function ReadyHome() {
             <button
               type="button"
               className="btn ghost sm"
-              onClick={() => {
-                const selection = window.getSelection?.()?.toString().trim().toLowerCase();
-                if (!selection) return;
-                setWordDrawerLemma(selection.split(/\s+/)[0] ?? selection);
-              }}
+              disabled={!selectionLemma}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => setWordDrawerLemma(selectionLemma)}
             >
               <Icons.Search size={12} /> Related docs
             </button>
@@ -410,7 +409,7 @@ function ReadyHome() {
       default:
         return null;
     }
-  }, [view]);
+  }, [view, selectionLemma]);
 
   const startDailySession = useCallback(
     async (budgetMinutes: 5 | 10 | 15) => {
@@ -457,6 +456,7 @@ function ReadyHome() {
             initialContent={reader.text}
             materialId={reader.id}
             onRead={recordReading}
+            onSelectionLemma={setSelectionLemma}
             onRestoreScratch={(source) => openReader(source, null)}
             onSaveCopy={isTauri() ? saveReaderCopy : undefined}
             onDrillLemma={setWordDrawerLemma}
@@ -591,7 +591,7 @@ function ReadyHome() {
 /**
  * Reader view shell — editorial header (eyebrow / serif title / sub) wrapping
  * the existing Tiptap-backed `ReaderPane`. The pane itself keeps its in-place
- * decorations and word-card popover.
+ * decorations and dictionary lookup.
  */
 function ReaderView(props: ComponentProps<typeof ReaderPane>) {
   return (

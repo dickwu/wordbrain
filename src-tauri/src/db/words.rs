@@ -24,7 +24,7 @@ pub struct WordRecord {
     pub exposure_count: i64,
     /// Learning-loop counter — `MIN(10, usage_count)` is the UX-facing
     /// "level". Independent of FSRS reps; bumped by every Story / Writing
-    /// register_word_use call.
+    /// submission transaction.
     pub usage_count: i64,
     pub marked_known_at: Option<i64>,
     pub user_note: Option<String>,

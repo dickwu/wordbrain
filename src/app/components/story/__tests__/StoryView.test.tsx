@@ -63,6 +63,30 @@ async function renderStory(onLibraryChange?: () => void) {
 }
 
 describe('StoryView', () => {
+  it('opens the dictionary from an empty queue and reloads enrolled words on close', async () => {
+    const { QueryClient, QueryClientProvider } = await import('@tanstack/react-query');
+    const { StoryView } = await import('../StoryView');
+    let enrolled = false;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'recent_practice_words' && enrolled)
+        return [{ id: 1, lemma: 'alpha', usageCount: 0, state: 'learning' }];
+      return [];
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <AntApp>
+          <StoryView />
+        </AntApp>
+      </QueryClientProvider>
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Add a learning target' }));
+    expect(invokeMock).toHaveBeenCalledWith('recent_practice_words', { limit: 5 });
+    await screen.findByPlaceholderText('Look up a word');
+    enrolled = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(await screen.findByText('alpha')).toBeDefined();
+  });
+
   it('seeds from recent_practice_words and shows Generate button', async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'recent_practice_words') {

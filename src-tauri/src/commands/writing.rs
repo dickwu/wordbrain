@@ -4,7 +4,7 @@
 //! sentence with `ai::ai_call` (claude-p → codex), persists the submission as a
 //! `materials` row with `source_kind = 'writing_submission'`, upserts edges
 //! into `word_materials` for the target plus any other recent-list lemmas the
-//! learner used, and fires `register_word_use(_, 'writing_train')` once for
+//! learner used, and records usage inside the submission transaction for
 //! the target plus once per OTHER recent-list lemma found in `raw_text`
 //! (deduped per submission).
 //!
@@ -88,10 +88,8 @@ pub async fn submit_writing(input: SubmitWritingInput) -> Result<WritingFeedback
         .ok_or_else(|| format!("word_id {} not found", input.target_word_id))?;
     let target_lemma = target.1.clone();
 
-    // 2. Detect OTHER recent-list lemmas the learner used. We pull a wide
-    //    window so the +1 fires for any practice-queue lemma in the text, not
-    //    only the active sidebar slice.
-    let recent = db::usage::recent_practice_words(90, 200)
+    // 2. Check a wider slice of the learning queue than the visible sidebar.
+    let recent = db::usage::recent_practice_words(200)
         .await
         .map_err(|e| format!("recent_practice_words: {e}"))?;
     let autonomous_text = autonomous_submission_text(&raw_text, &target_lemma);

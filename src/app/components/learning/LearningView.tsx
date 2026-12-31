@@ -15,7 +15,6 @@ import {
 } from '@/app/lib/ipc';
 
 const ACTIVITY_DAYS = 14;
-const PRACTICE_WINDOW_DAYS = 14;
 const PRACTICE_LIMIT = 12;
 
 export type DailyBudgetMinutes = DailyLearningBudgetMinutes;
@@ -105,9 +104,7 @@ export function LearningView({
       const [s, recs, words] = await Promise.all([
         learningStats(ACTIVITY_DAYS),
         recommendNext(0.035, 3).catch(() => [] as RecommendedMaterial[]),
-        recentPracticeWordsIpc(PRACTICE_WINDOW_DAYS, PRACTICE_LIMIT).catch(
-          () => [] as RecentWordIpc[]
-        ),
+        recentPracticeWordsIpc(PRACTICE_LIMIT).catch(() => [] as RecentWordIpc[]),
       ]);
       setStats(s);
       setNextReads(recs);

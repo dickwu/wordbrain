@@ -1,5 +1,6 @@
 'use client';
 
+import { EmptyPracticeQueue } from '@/app/components/common/EmptyPracticeQueue';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App as AntApp, Alert, Button, Empty, Space, Tag, Typography, theme } from 'antd';
 import { useEditor, EditorContent, type Editor } from '@tiptap/react';
@@ -28,7 +29,6 @@ import { diffWords } from './diff';
 
 const { Text } = Typography;
 
-const WINDOW_DAYS_DEFAULT = 14;
 const SIDEBAR_LIMIT = 50;
 const WRITING_DRAFT_STORAGE_PREFIX = 'writingDraft:';
 
@@ -81,12 +81,7 @@ function recoverTargets(queue: WritingTarget[]): WritingTarget[] {
   return [...recovered, ...queue];
 }
 
-interface WritingViewProps {
-  /** Optional override of the recent-words window (default 14d). */
-  windowDays?: number;
-}
-
-export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewProps) {
+export function WritingView() {
   const { message } = AntApp.useApp();
   const { token } = theme.useToken();
   const [recent, setRecent] = useState<WritingTarget[]>([]);
@@ -106,7 +101,7 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
     }
     setLoading(true);
     try {
-      const rows = recoverTargets(await recentPracticeWordsIpc(windowDays, SIDEBAR_LIMIT));
+      const rows = recoverTargets(await recentPracticeWordsIpc(SIDEBAR_LIMIT));
       setRecent(rows);
       setActiveIdx((idx) => (idx >= rows.length ? 0 : idx));
     } catch (err) {
@@ -116,7 +111,7 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
     } finally {
       setLoading(false);
     }
-  }, [windowDays, message]);
+  }, [message]);
 
   useEffect(() => {
     void fetchRecent();
@@ -487,9 +482,9 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
                 />
               )}
             </>
-          ) : (
-            <Empty description="Add a word to learning to begin writing practice." />
-          )}
+          ) : !loading && isTauri() ? (
+            <EmptyPracticeQueue onRefresh={fetchRecent} />
+          ) : null}
         </div>
       </div>
     </div>

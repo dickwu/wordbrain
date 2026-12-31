@@ -1,23 +1,17 @@
-//! Learning-loop telemetry helpers.
-//!
-//! `usage_count` on the words row + the `word_usage_log` audit table form the
-//! "Level (0–10)" surface defined in `.omc/specs/deep-interview-wordbrain-finish-learning-loop.md`.
-//! Every Story / Writing surface "use" event flows through
-//! [`register_word_use_on_conn`] (atomic `BEGIN IMMEDIATE … COMMIT`) and the
-//! Story / Writing sidebars pull their candidate set from
-//! [`recent_practice_words_on_conn`].
+//! Practice queue and usage log constants. Story and Writing record usage
+//! inside their own submission transactions.
 
 use turso::{Connection, Value};
 
 use super::{get_connection, DbResult};
 
-/// Allowed `surface` values for [`register_word_use_on_conn`]. Mirrors the
+/// Allowed surface values. Mirrors the
 /// CHECK constraint on `word_usage_log.surface`.
 pub const SURFACE_STORY_REVIEW: &str = "story_review";
 pub const SURFACE_WRITING_TRAIN: &str = "writing_train";
 
 /// One row of the recent-practice sidebar feed. Sort key is `usage_count ASC,
-/// first_seen_at DESC`; `level` is derived as `MIN(10, usage_count)` so the
+/// first_seen_at ASC`; `level` is derived as `MIN(10, usage_count)` so the
 /// frontend never has to compute it.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +85,7 @@ pub async fn register_word_use_on_conn(
     }
 }
 
+/// Compatibility path for old clients. Current submissions log usage in their own transactions.
 pub async fn register_word_use(word_id: i64, surface: &str) -> DbResult<u32> {
     let conn = get_connection()?.lock().await;
     register_word_use_on_conn(&conn, word_id, surface).await
@@ -111,16 +106,8 @@ pub async fn register_word_use(word_id: i64, surface: &str) -> DbResult<u32> {
 /// ORDER BY usage_count ASC, COALESCE(first_seen_at, 0) ASC, id ASC
 /// LIMIT ?
 /// ```
-/// The composite index `idx_words_usage_count_first_seen` makes the
-/// `ORDER BY` resolvable without a sort buffer.
-///
-/// `first_seen_at` is stored as ms-since-epoch (see `db::now_ms`) so the
-/// cutoff is computed in Rust rather than SQL — that keeps the query
-/// independent of SQLite's `datetime()` semantics + the rest of the
-/// codebase's INTEGER-timestamp convention.
 pub async fn recent_practice_words_on_conn(
     conn: &Connection,
-    _window_days: u32,
     limit: u32,
 ) -> DbResult<Vec<RecentWord>> {
     if limit == 0 {
@@ -153,9 +140,9 @@ pub async fn recent_practice_words_on_conn(
     Ok(out)
 }
 
-pub async fn recent_practice_words(window_days: u32, limit: u32) -> DbResult<Vec<RecentWord>> {
+pub async fn recent_practice_words(limit: u32) -> DbResult<Vec<RecentWord>> {
     let conn = get_connection()?.lock().await;
-    recent_practice_words_on_conn(&conn, window_days, limit).await
+    recent_practice_words_on_conn(&conn, limit).await
 }
 
 #[cfg(test)]
@@ -274,10 +261,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recent_practice_words_orders_by_usage_then_first_seen_desc() {
+    async fn recent_practice_words_orders_by_usage_then_oldest_first() {
         let conn = setup_db().await;
         let now = super::super::now_ms();
-        // Two days of slack inside the window so first_seen_at differs.
         seed(&conn, "alpha", "learning", 2, now - 1_000).await; // higher level
         seed(&conn, "bravo", "learning", 0, now - 2_000).await; // older same-level
         seed(&conn, "charlie", "unknown", 0, now - 500).await; // newer same-level
@@ -287,7 +273,7 @@ mod tests {
         seed(&conn, "echo", "known", 0, now - 1_000).await;
         seed(&conn, "foxtrot", "unknown", 0, now - 100).await;
 
-        let rows = recent_practice_words_on_conn(&conn, 14, 50).await.unwrap();
+        let rows = recent_practice_words_on_conn(&conn, 50).await.unwrap();
         let lemmas: Vec<&str> = rows.iter().map(|r| r.lemma.as_str()).collect();
         // Level-0 rows come first; among them the older enrolled word wins.
         assert_eq!(lemmas, vec!["delta", "bravo", "alpha"]);
@@ -304,7 +290,7 @@ mod tests {
         let conn = setup_db().await;
         let now = super::super::now_ms();
         seed(&conn, "alpha", "learning", 25, now - 1_000).await;
-        let rows = recent_practice_words_on_conn(&conn, 14, 50).await.unwrap();
+        let rows = recent_practice_words_on_conn(&conn, 50).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].usage_count, 25);
         assert_eq!(rows[0].level, 10);
@@ -324,7 +310,7 @@ mod tests {
             )
             .await;
         }
-        let rows = recent_practice_words_on_conn(&conn, 14, 2).await.unwrap();
+        let rows = recent_practice_words_on_conn(&conn, 2).await.unwrap();
         assert_eq!(rows.len(), 2);
     }
 

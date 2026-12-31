@@ -45,8 +45,7 @@ pub struct WritingFeedback {
     pub usage_verdict: String,
     pub usage_explanation: String,
     pub synonym_spans: Vec<SynonymSpan>,
-    /// Post-increment usage counter for the target word (after the +1 from
-    /// `register_word_use`).
+    /// Target usage after the submission transaction.
     pub new_usage_count: i64,
     pub operation_id: String,
     pub attempt_id: String,

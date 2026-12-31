@@ -306,7 +306,7 @@ pub async fn apply(conn: &Connection) -> DbResult<()> {
     .await?;
 
     // 4.7 Per-event log for the learning-loop usage counter. Every
-    // `register_word_use` IPC call inserts one row here so the +1 stream
+    // usage increment inserts one row here so the +1 stream
     // is auditable / replayable independent of the cumulative counter on
     // the words row. Surface enum is enforced via CHECK because this table
     // is created fresh, never altered.
