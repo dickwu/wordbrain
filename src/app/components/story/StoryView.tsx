@@ -257,6 +257,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
     setRegenerating(true);
     try {
       const result = await regenerateStory(story.material_id);
+      removeStoryReviewState(result.material_id);
       applyStory(result);
       await refreshHistory();
       message.success('Story regenerated and overwritten.');
@@ -267,20 +268,16 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
     }
   }, [story, applyStory, refreshHistory, message]);
 
-  const persistBlankState = useCallback((materialId: number, next: BlankState[]) => {
-    writeStoryReviewState(materialId, next);
-  }, []);
-
   const onFreeTextChange = useCallback(
     (blankIdx: number, picked: string) => {
       if (!story) return;
       setBlanks((prev) => {
         const next = prev.map((b, i) => (i === blankIdx ? { ...b, picked, error: null } : b));
-        persistBlankState(story.material_id, next);
+        writeStoryReviewState(story, next);
         return next;
       });
     },
-    [story, persistBlankState]
+    [story]
   );
 
   const onRevealChoices = useCallback(
@@ -290,11 +287,11 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
         const next = prev.map((b, i) =>
           i === blankIdx ? { ...b, choicesVisible: true, assisted: true, error: null } : b
         );
-        persistBlankState(story.material_id, next);
+        writeStoryReviewState(story, next);
         return next;
       });
     },
-    [story, persistBlankState]
+    [story]
   );
 
   const onRedoBlank = useCallback(
@@ -319,11 +316,11 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
               }
             : b
         );
-        persistBlankState(story.material_id, next);
+        writeStoryReviewState(story, next);
         return next;
       });
     },
-    [story, persistBlankState]
+    [story]
   );
 
   const onAnswer = useCallback(
@@ -363,6 +360,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
         });
 
         setBlanks((prev) => {
+          if (prev[blankIdx]?.attemptId !== state.attemptId) return prev;
           const next = prev.map((b, i) =>
             i === blankIdx
               ? {
@@ -380,7 +378,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
                 }
               : b
           );
-          persistBlankState(story.material_id, next);
+          writeStoryReviewState(story, next);
           return next;
         });
 
@@ -395,15 +393,17 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
             );
             await saveStoryExplanation(outcome.attempt_id, explanation);
             setBlanks((prev) => {
+              if (prev[blankIdx]?.attemptId !== outcome.attempt_id) return prev;
               const next = prev.map((b, i) =>
                 i === blankIdx ? { ...b, explanation, loadingExplanation: false, error: null } : b
               );
-              persistBlankState(story.material_id, next);
+              writeStoryReviewState(story, next);
               return next;
             });
           } catch (err) {
             message.error(`generate_mcq_explanation failed: ${err}`);
             setBlanks((prev) => {
+              if (prev[blankIdx]?.attemptId !== outcome.attempt_id) return prev;
               const next = prev.map((b, i) =>
                 i === blankIdx
                   ? {
@@ -413,7 +413,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
                     }
                   : b
               );
-              persistBlankState(story.material_id, next);
+              writeStoryReviewState(story, next);
               return next;
             });
           }
@@ -421,17 +421,18 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
       } catch (err) {
         message.error(`submit_story_answer failed: ${err}`);
         setBlanks((prev) => {
+          if (prev[blankIdx]?.attemptId !== state.attemptId) return prev;
           const next = prev.map((b, i) =>
             i === blankIdx
               ? { ...b, savingAnswer: false, error: 'Answer not saved yet. Try again.' }
               : b
           );
-          persistBlankState(story.material_id, next);
+          writeStoryReviewState(story, next);
           return next;
         });
       }
     },
-    [story, blanks, known, message, persistBlankState]
+    [story, blanks, known, message]
   );
 
   const storySegments = useMemo(() => {
@@ -994,7 +995,7 @@ function splitOnPlaceholders(
 }
 
 function makeBlankState(story: StoryMaterialIpc): BlankState[] {
-  const restored = readStoryReviewState(story.material_id);
+  const restored = readStoryReviewState(story);
   return story.blanks.map((b, i) => {
     const prev = restored.find((row) => row.index === b.index) ?? restored[i];
     return {
@@ -1038,12 +1039,22 @@ function storyReviewStorageKey(materialId: number): string {
   return recoveryStorageKey(`${STORY_REVIEW_STORAGE_PREFIX}${materialId}`);
 }
 
-function readStoryReviewState(materialId: number): BlankState[] {
+function storyRevision(story: StoryMaterialIpc): string {
+  return JSON.stringify([story.story_text, story.blanks]);
+}
+
+function readStoryReviewState(story: StoryMaterialIpc): BlankState[] {
   if (typeof window === 'undefined') return [];
   try {
-    const raw = window.localStorage.getItem(storyReviewStorageKey(materialId));
+    const raw = window.localStorage.getItem(storyReviewStorageKey(story.material_id));
     if (!raw) return [];
-    const parsed = JSON.parse(raw) as Partial<BlankState>[];
+    const saved = JSON.parse(raw);
+    // Older installations stored the rows directly, without a content revision.
+    const parsed: Partial<BlankState>[] = Array.isArray(saved)
+      ? saved
+      : saved.revision === storyRevision(story)
+        ? saved.rows
+        : [];
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter((row) => typeof row.index === 'number')
@@ -1068,7 +1079,7 @@ function readStoryReviewState(materialId: number): BlankState[] {
   }
 }
 
-function writeStoryReviewState(materialId: number, blanks: BlankState[]): void {
+function writeStoryReviewState(story: StoryMaterialIpc, blanks: BlankState[]): void {
   if (typeof window === 'undefined') return;
   const stable = blanks.map((b) => ({
     index: b.index,
@@ -1081,7 +1092,10 @@ function writeStoryReviewState(materialId: number, blanks: BlankState[]): void {
     choicesVisible: b.choicesVisible,
     explanation: b.explanation,
   }));
-  window.localStorage.setItem(storyReviewStorageKey(materialId), JSON.stringify(stable));
+  window.localStorage.setItem(
+    storyReviewStorageKey(story.material_id),
+    JSON.stringify({ revision: storyRevision(story), rows: stable })
+  );
 }
 
 function removeStoryReviewState(materialId: number): void {

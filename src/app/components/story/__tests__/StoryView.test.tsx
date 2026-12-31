@@ -588,10 +588,20 @@ describe('StoryView', () => {
     await waitFor(() => expect(screen.getByText(/Original/)).toBeDefined());
     expect(screen.getByLabelText(/Blank 1 answer/i)).toBeDefined();
 
+    fireEvent.change(screen.getByLabelText(/Blank 1 answer/i), { target: { value: 'door' } });
+    fireEvent.click(screen.getByText('Show choices'));
     fireEvent.click(screen.getByText(/Regenerate and overwrite/i));
 
     await waitFor(() => expect(screen.getByText(/Replacement/)).toBeDefined());
     expect(invokeMock).toHaveBeenCalledWith('regenerate_story', { materialId: 7 });
+    expect((screen.getByLabelText(/Blank 1 answer/i) as HTMLInputElement).value).toBe('');
+    expect(window.localStorage.getItem('wordbrain:recovery:preview:storyReview:7')).toBeNull();
+
+    // The history mock still returns the old content under the same material ID.
+    fireEvent.change(screen.getByLabelText(/Blank 1 answer/i), { target: { value: 'dawn' } });
+    fireEvent.click(screen.getByText('Generate new story'));
+    fireEvent.click((await screen.findByText('Original Story')).closest('button')!);
+    expect(((await screen.findByLabelText(/Blank 1 answer/i)) as HTMLInputElement).value).toBe('');
   });
 
   it('Generate new story returns from review to the word picker', async () => {
