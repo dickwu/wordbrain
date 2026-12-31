@@ -145,6 +145,7 @@ fn read_archive_string(
 fn find_opf_path(archive: &mut zip::ZipArchive<std::fs::File>) -> Result<String, String> {
     let container = read_archive_string(archive, "META-INF/container.xml")?;
     let mut reader = Reader::from_str(&container);
+    reader.config_mut().allow_dangling_amp = true;
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     loop {
@@ -153,11 +154,11 @@ fn find_opf_path(archive: &mut zip::ZipArchive<std::fs::File>) -> Result<String,
             .map_err(|e| format!("container.xml: {e}"))?
         {
             Event::Empty(e) | Event::Start(e) => {
-                if e.local_name().as_ref() == b"rootfile" {
+                if e.local_name().as_ref() == "rootfile" {
                     for attr in e.attributes().flatten() {
-                        if attr.key.local_name().as_ref() == b"full-path" {
+                        if attr.key.local_name().as_ref() == "full-path" {
                             let v = attr
-                                .unescape_value()
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                 .map_err(|e| format!("full-path: {e}"))?;
                             return Ok(v.into_owned());
                         }
@@ -183,6 +184,7 @@ fn parse_package(opf: &str) -> Result<Package, String> {
     let mut manifest = HashMap::new();
     let mut spine = Vec::new();
     let mut reader = Reader::from_str(opf);
+    reader.config_mut().allow_dangling_amp = true;
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut in_spine = false;
@@ -192,26 +194,26 @@ fn parse_package(opf: &str) -> Result<Package, String> {
             .read_event_into(&mut buf)
             .map_err(|e| format!("package opf: {e}"))?
         {
-            Event::Start(e) if e.local_name().as_ref() == b"spine" => {
+            Event::Start(e) if e.local_name().as_ref() == "spine" => {
                 in_spine = true;
             }
-            Event::End(e) if e.local_name().as_ref() == b"spine" => {
+            Event::End(e) if e.local_name().as_ref() == "spine" => {
                 in_spine = false;
             }
             Event::Empty(e) | Event::Start(e) => match e.local_name().as_ref() {
-                b"item" => {
+                "item" => {
                     let mut id = None;
                     let mut href = None;
                     let mut media_type = String::new();
                     for attr in e.attributes().flatten() {
                         let val = attr
-                            .unescape_value()
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                             .map_err(|e| format!("attr: {e}"))?
                             .into_owned();
                         match attr.key.local_name().as_ref() {
-                            b"id" => id = Some(val),
-                            b"href" => href = Some(val),
-                            b"media-type" => media_type = val,
+                            "id" => id = Some(val),
+                            "href" => href = Some(val),
+                            "media-type" => media_type = val,
                             _ => {}
                         }
                     }
@@ -222,10 +224,12 @@ fn parse_package(opf: &str) -> Result<Package, String> {
                         }
                     }
                 }
-                b"itemref" if in_spine => {
+                "itemref" if in_spine => {
                     for attr in e.attributes().flatten() {
-                        if attr.key.local_name().as_ref() == b"idref" {
-                            let v = attr.unescape_value().map_err(|e| format!("attr: {e}"))?;
+                        if attr.key.local_name().as_ref() == "idref" {
+                            let v = attr
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                                .map_err(|e| format!("attr: {e}"))?;
                             spine.push(v.into_owned());
                         }
                     }
@@ -254,6 +258,7 @@ fn parse_package(opf: &str) -> Result<Package, String> {
 fn extract_chapter(html: &str) -> (String, Vec<String>) {
     let mut reader = Reader::from_str(html);
     reader.config_mut().trim_text(false);
+    reader.config_mut().allow_dangling_amp = true;
     reader.config_mut().check_end_names = false;
 
     let mut title = String::new();
@@ -274,20 +279,59 @@ fn extract_chapter(html: &str) -> (String, Vec<String>) {
     }
 
     let mut buf = Vec::new();
+    // Newer quick-xml emits entity references as separate events. Recombine
+    // each text run so that a run containing an invalid entity is still
+    // dropped as a whole, matching the previous parser behavior.
+    let mut raw_run = String::new();
+    let mut has_run = false;
     loop {
-        match reader.read_event_into(&mut buf) {
+        let event = reader.read_event_into(&mut buf);
+        match &event {
+            Ok(Event::Text(e)) => {
+                raw_run.push_str(e.as_ref());
+                has_run = true;
+                buf.clear();
+                continue;
+            }
+            Ok(Event::GeneralRef(e)) => {
+                raw_run.push('&');
+                raw_run.push_str(e.as_ref());
+                raw_run.push(';');
+                has_run = true;
+                buf.clear();
+                continue;
+            }
+            _ => {}
+        }
+        if has_run {
+            if skip_depth == 0 {
+                let decoded = quick_xml::escape::unescape(&raw_run)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_default();
+                if in_title_tag {
+                    title.push_str(&decoded);
+                } else if in_h1_or_header {
+                    heading_buf.push_str(&decoded);
+                } else {
+                    current.push_str(&decoded);
+                }
+            }
+            raw_run.clear();
+            has_run = false;
+        }
+        match event {
             Ok(Event::Start(e)) => {
                 let name = e.local_name();
                 let n = name.as_ref();
                 match n {
-                    b"script" | b"style" => skip_depth += 1,
-                    b"title" => in_title_tag = true,
-                    b"h1" | b"h2" | b"h3" => {
+                    "script" | "style" => skip_depth += 1,
+                    "title" => in_title_tag = true,
+                    "h1" | "h2" | "h3" => {
                         in_h1_or_header = true;
                         heading_buf.clear();
                         flush(&mut current, &mut paragraphs);
                     }
-                    b"p" | b"div" | b"section" | b"blockquote" | b"li" => {
+                    "p" | "div" | "section" | "blockquote" | "li" => {
                         flush(&mut current, &mut paragraphs);
                     }
                     _ => {}
@@ -297,13 +341,13 @@ fn extract_chapter(html: &str) -> (String, Vec<String>) {
                 let name = e.local_name();
                 let n = name.as_ref();
                 match n {
-                    b"script" | b"style" => {
+                    "script" | "style" => {
                         if skip_depth > 0 {
                             skip_depth -= 1;
                         }
                     }
-                    b"title" => in_title_tag = false,
-                    b"h1" | b"h2" | b"h3" => {
+                    "title" => in_title_tag = false,
+                    "h1" | "h2" | "h3" => {
                         in_h1_or_header = false;
                         let heading = collapse_ws(&heading_buf);
                         if !heading.is_empty() {
@@ -314,34 +358,21 @@ fn extract_chapter(html: &str) -> (String, Vec<String>) {
                         }
                         heading_buf.clear();
                     }
-                    b"p" | b"div" | b"section" | b"blockquote" | b"li" => {
+                    "p" | "div" | "section" | "blockquote" | "li" => {
                         flush(&mut current, &mut paragraphs);
                     }
-                    b"br" => current.push('\n'),
+                    "br" => current.push('\n'),
                     _ => {}
                 }
             }
             Ok(Event::Empty(e)) => {
-                if e.local_name().as_ref() == b"br" {
+                if e.local_name().as_ref() == "br" {
                     current.push('\n');
-                }
-            }
-            Ok(Event::Text(e)) => {
-                if skip_depth > 0 {
-                    continue;
-                }
-                let decoded = e.unescape().map(|c| c.into_owned()).unwrap_or_default();
-                if in_title_tag {
-                    title.push_str(&decoded);
-                } else if in_h1_or_header {
-                    heading_buf.push_str(&decoded);
-                } else {
-                    current.push_str(&decoded);
                 }
             }
             Ok(Event::CData(e)) => {
                 if skip_depth == 0 {
-                    if let Ok(s) = std::str::from_utf8(&e) {
+                    if let Ok(s) = std::str::from_utf8(e.as_bytes()) {
                         current.push_str(s);
                     }
                 }
@@ -633,5 +664,38 @@ mod tests {
             "chap1.xhtml"
         );
         assert_eq!(normalise_archive_path("./a/b"), "a/b");
+    }
+    #[test]
+    fn decodes_chapter_entities_and_preserves_invalid_entity_behavior() {
+        let (title, paragraphs) = extract_chapter(
+            "<html><head><title>Tom &amp; Jerry</title></head><body>\
+             <h1>A &#x26; B</h1>\
+             <p>&lt;hello&gt; &#65; &quot;world&quot; &apos;!</p>\
+             <p>Drop this &nbsp; whole run</p>\
+             <p>Drop dangling & ampersand</p>\
+             <script>&amp; hidden</script>\
+             <p><![CDATA[Raw & text]]></p>final &amp; text</body></html>",
+        );
+        assert_eq!(title, "Tom & Jerry");
+        assert_eq!(
+            paragraphs,
+            vec![
+                "A & B",
+                "<hello> A \"world\" '!",
+                "Raw & text",
+                "final & text"
+            ]
+        );
+        assert_eq!(extract_chapter("<p>end &#66;").1, vec!["end B"]);
+        assert_eq!(
+            extract_chapter("<p>before</p>after &amp; <broken").1,
+            vec!["before", "after &"]
+        );
+        let package = parse_package(
+            "<package><manifest><item id='a' href='a&amp;b.xhtml' media-type='application/xhtml+xml'/>\
+             </manifest><spine><itemref idref='a'/></spine></package>"
+        ).unwrap();
+        assert_eq!(package.manifest["a"], "a&b.xhtml");
+        assert_eq!(package.spine, vec!["a"]);
     }
 }
