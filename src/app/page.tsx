@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentProps } from 'react';
 import { App as AntApp } from 'antd';
 import { DatabaseGate } from '@/app/components/common/DatabaseGate';
@@ -49,12 +49,11 @@ import {
   loadMaterial,
   recordMaterialClose,
   saveMaterial,
-  type EpubChapter,
   type MaterialForWord,
   type MaterialSummary,
 } from '@/app/lib/ipc';
 import { buildMaterialInput, deriveTitle } from '@/app/lib/material-builder';
-import { saveEpubWithChapters } from '@/app/lib/epub-import';
+import { saveEpubWithChapters, type SavedEpubChapter } from '@/app/lib/epub-import';
 
 const DEMO_TEXT = `Curiosity is the engine of every vocabulary you will ever own. Pick up a book, notice the words that snag your attention, and start turning strangers into acquaintances one sentence at a time. The network grows whether you are watching it or not.`;
 
@@ -83,8 +82,11 @@ function ReadyHome() {
   const { message } = AntApp.useApp();
   const [importOpen, setImportOpen] = useState(false);
   const [historyLookup, setHistoryLookup] = useState<{ word: string; nonce: number } | null>(null);
-  const [readerSeed, setReaderSeed] = useState<string>(DEMO_TEXT);
-  const [activeMaterialId, setActiveMaterialId] = useState<number | null>(null);
+  const [reader, setReader] = useState<{ text: string; id: number | null }>({
+    text: DEMO_TEXT,
+    id: null,
+  });
+  const readerRequest = useRef(0);
   // v0.3 Fri-night: learning-first repositioning — default landing is the Learning
   // view, not the Reader. See ~/.gstack/projects/dickwu-wordbrain/.../design-*.md.
   const [view, setView] = useState<ViewId>('learning');
@@ -106,7 +108,7 @@ function ReadyHome() {
   // from the library). The picker prefers the in-memory list if present.
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerBookTitle, setPickerBookTitle] = useState('');
-  const [pickerChapters, setPickerChapters] = useState<EpubChapter[] | null>(null);
+  const [pickerChapters, setPickerChapters] = useState<SavedEpubChapter[] | null>(null);
   const [pickerSaved, setPickerSaved] = useState<MaterialSummary[] | null>(null);
   const [, setActiveBookId] = useState<number | null>(null);
 
@@ -137,9 +139,11 @@ function ReadyHome() {
   // us having to wire each mutation site up to call refresh on its own.
   useEffect(() => {
     if (!isTauri()) return;
+    let cancelled = false;
     const tick = async () => {
       try {
         const rows = await listMaterials();
+        if (cancelled) return;
         setStoryUnread(
           rows.filter((m) => m.source_kind === 'ai_story' && m.read_at === null).length
         );
@@ -151,7 +155,10 @@ function ReadyHome() {
     };
     void tick();
     const id = window.setInterval(() => void tick(), 30_000);
-    return () => window.clearInterval(id);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
   }, [libraryRefresh]);
 
   // Compute the writing-hint label for the sidebar tooltip — lowest-level
@@ -207,57 +214,46 @@ function ReadyHome() {
     [message]
   );
 
+  const openReader = useCallback((text: string, id: number | null) => {
+    readerRequest.current += 1;
+    setReader({ text, id });
+    setView('reader');
+  }, []);
+
   const onImportSubmit = useCallback(
-    async (raw: string) => {
-      setActiveMaterialId(null);
-      setReaderSeed(raw);
+    async (raw: string, file?: ImportedFile) => {
+      const request = ++readerRequest.current;
       setImportOpen(false);
       if (!isTauri()) {
-        message.success(`Loaded ${raw.length.toLocaleString()} chars into reader`);
+        openReader(raw, null);
+        message.success(
+          `Loaded ${file?.suggestedTitle || raw.length.toLocaleString() + ' chars'} into reader`
+        );
         return;
       }
       try {
-        const input = buildMaterialInput({ title: deriveTitle(raw), raw });
+        const input = buildMaterialInput({
+          title: file?.suggestedTitle || deriveTitle(raw),
+          raw,
+          sourceKind: file ? 'file' : 'paste',
+          originPath: file?.originPath,
+        });
         const out = await saveMaterial(input);
-        setActiveMaterialId(out.material_id);
+        if (request === readerRequest.current) openReader(raw, out.material_id);
         setLibraryRefresh((n) => n + 1);
         message.success(
           `Saved ${out.unique_tokens.toLocaleString()} unique words (${out.unknown_count_at_import} unknown).`
         );
       } catch (err) {
+        if (request === readerRequest.current) openReader(raw, null);
         message.error(`save_material failed: ${err}`);
       }
     },
-    [message]
+    [message, openReader]
   );
-
   const onFilePicked = useCallback(
-    async (payload: ImportedFile) => {
-      setImportOpen(false);
-      setActiveMaterialId(null);
-      setReaderSeed(payload.text);
-      if (!isTauri()) {
-        message.success(`Loaded ${payload.suggestedTitle} into reader`);
-        return;
-      }
-      try {
-        const input = buildMaterialInput({
-          title: payload.suggestedTitle || deriveTitle(payload.text),
-          raw: payload.text,
-          sourceKind: 'file',
-          originPath: payload.originPath,
-        });
-        const out = await saveMaterial(input);
-        setActiveMaterialId(out.material_id);
-        setLibraryRefresh((n) => n + 1);
-        message.success(
-          `Imported "${payload.suggestedTitle}" · ${out.unique_tokens.toLocaleString()} unique words (${out.unknown_count_at_import} unknown).`
-        );
-      } catch (err) {
-        message.error(`save_material failed: ${err}`);
-      }
-    },
-    [message]
+    (file: ImportedFile) => onImportSubmit(file.text, file),
+    [onImportSubmit]
   );
 
   const onEpubPicked = useCallback(
@@ -277,22 +273,26 @@ function ReadyHome() {
         setActiveBookId(result.bookId);
         setPickerBookTitle(suggestedTitle);
         setPickerChapters(result.pickerChapters);
-        setPickerSaved(result.savedChapters);
-        setPickerOpen(result.pickerChapters.length > 0 || result.savedChapters.length > 0);
+        setPickerSaved(null);
+        setPickerOpen(result.pickerChapters.length > 0);
         setLibraryRefresh((n) => n + 1);
-        if (result.failedChapters.length > 0) {
-          const failed = result.failedChapters
-            .slice(0, 3)
-            .map((chapter) => `chapter ${chapter.index + 1} (${chapter.title})`)
-            .join(', ');
-          message.warning(
-            `Imported "${suggestedTitle}" with ${result.pickerChapters.length}/${chapters.length} chapters saved; failed ${failed}.`
-          );
-        } else {
-          message.success(
-            `Imported "${suggestedTitle}" · ${chapters.length} chapter${chapters.length === 1 ? '' : 's'}.`
-          );
-        }
+        const details = [
+          `Imported "${suggestedTitle}" · ${result.pickerChapters.length}/${chapters.length} readable chapters saved.`,
+          payload.skipped_short ? `${payload.skipped_short} short pages skipped.` : '',
+          payload.errors.length
+            ? `${payload.errors.length} unreadable: ${payload.errors.slice(0, 3).join(', ')}.`
+            : '',
+          result.failedChapters.length
+            ? `Save failed: ${result.failedChapters
+                .slice(0, 3)
+                .map((chapter) => chapter.title)
+                .join(', ')}.`
+            : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        if (result.failedChapters.length || payload.errors.length) message.warning(details);
+        else message.success(details);
       } catch (err) {
         message.error(`EPUB import failed: ${err}`);
       }
@@ -304,77 +304,65 @@ function ReadyHome() {
     async (index: number) => {
       try {
         if (pickerChapters && pickerChapters[index]) {
-          setReaderSeed(pickerChapters[index].raw_text);
-          const savedRow = pickerSaved?.[index];
-          setActiveMaterialId(savedRow?.id ?? null);
-          setView('reader');
+          const chapter = pickerChapters[index];
+          openReader(chapter.raw_text, chapter.materialId);
           setPickerOpen(false);
           return;
         }
         if (pickerSaved && pickerSaved[index]) {
           const row = pickerSaved[index];
+          const request = ++readerRequest.current;
           const full = await loadMaterial(row.id);
+          if (request !== readerRequest.current) return;
           if (!full) {
             message.error('Chapter not found.');
             return;
           }
-          setReaderSeed(full.raw_text);
-          setActiveMaterialId(full.id);
-          setView('reader');
+          openReader(full.raw_text, full.id);
           setPickerOpen(false);
         }
       } catch (err) {
         message.error(`Open chapter failed: ${err}`);
       }
     },
-    [message, pickerChapters, pickerSaved]
+    [message, openReader, pickerChapters, pickerSaved]
+  );
+
+  const openMaterialById = useCallback(
+    async (materialId: number) => {
+      const request = ++readerRequest.current;
+      try {
+        const full = await loadMaterial(materialId);
+        if (request !== readerRequest.current) return;
+        if (!full) {
+          message.error('Material not found');
+          return;
+        }
+        openReader(full.raw_text, full.id);
+      } catch (err) {
+        message.error(`open material failed: ${err}`);
+      }
+    },
+    [message, openReader]
   );
 
   const onOpenFromLibrary = useCallback(
     async (mat: MaterialSummary) => {
+      if (mat.source_kind !== 'epub') return openMaterialById(mat.id);
+      const request = ++readerRequest.current;
       try {
-        if (mat.source_kind === 'epub') {
-          const saved = await listChildMaterials(mat.id);
-          setActiveBookId(mat.id);
-          setPickerBookTitle(mat.title);
-          setPickerChapters(null);
-          setPickerSaved(saved);
-          setPickerOpen(true);
-          return;
-        }
-        const full = await loadMaterial(mat.id);
-        if (!full) {
-          message.error('Material not found');
-          return;
-        }
-        setReaderSeed(full.raw_text);
-        setActiveMaterialId(mat.id);
-        setView('reader');
+        const saved = await listChildMaterials(mat.id);
+        if (request !== readerRequest.current) return;
+        setActiveBookId(mat.id);
+        setPickerBookTitle(mat.title);
+        setPickerChapters(null);
+        setPickerSaved(saved);
+        setPickerOpen(true);
       } catch (err) {
         message.error(`open material failed: ${err}`);
       }
     },
-    [message]
-  );
-
-  // Open a saved material in the Reader by id (loads the full body first so
-  // the pane never shows stale text against a fresh material id).
-  const openMaterialById = useCallback(
-    async (materialId: number) => {
-      try {
-        const full = await loadMaterial(materialId);
-        if (!full) {
-          message.error('Material not found');
-          return;
-        }
-        setReaderSeed(full.raw_text);
-        setActiveMaterialId(materialId);
-        setView('reader');
-      } catch (err) {
-        message.error(`open material failed: ${err}`);
-      }
-    },
-    [message]
+    [message, openMaterialById]
   );
 
   // Profile-drawer clicks route by source kind: AI stories reopen in the
@@ -466,13 +454,10 @@ function ReadyHome() {
       case 'reader':
         return (
           <ReaderView
-            initialContent={readerSeed}
-            materialId={activeMaterialId}
+            initialContent={reader.text}
+            materialId={reader.id}
             onRead={recordReading}
-            onRestoreScratch={(source) => {
-              setActiveMaterialId(null);
-              setReaderSeed(source);
-            }}
+            onRestoreScratch={(source) => openReader(source, null)}
             onSaveCopy={isTauri() ? saveReaderCopy : undefined}
             onDrillLemma={setWordDrawerLemma}
           />
@@ -480,7 +465,7 @@ function ReadyHome() {
       case 'learning':
         return renderLearningView();
       case 'review':
-        if (dailyLearning.loading || !dailyLearning.dailySession) return renderLearningView();
+        if (!dailyLearning.dailySession) return renderLearningView();
         return (
           <ReviewSession
             onDrillLemma={setWordDrawerLemma}
@@ -489,6 +474,7 @@ function ReadyHome() {
             submittingDailyAttempt={dailyLearning.submitting}
             onSubmitDailyAttempt={dailyLearning.submitAttempt}
             onSkipDailyItem={dailyLearning.skipAttempt}
+            onResumeDailySession={continueDailySession}
             onPauseDailySession={dailyLearning.pause}
             onRevealDailyItem={dailyLearning.revealItem}
             onEnableFormRecall={dailyLearning.enableFormRecallForItem}
@@ -497,6 +483,7 @@ function ReadyHome() {
       case 'story':
         return (
           <StoryView
+            onLibraryChange={() => setLibraryRefresh((n) => n + 1)}
             onDrillLemma={setWordDrawerLemma}
             openStoryId={storyToOpen}
             onOpenStoryConsumed={() => setStoryToOpen(null)}

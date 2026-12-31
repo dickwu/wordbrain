@@ -153,8 +153,8 @@ export async function saveMaterial(input: SaveMaterialInput): Promise<SaveMateri
   return invoke<SaveMaterialOutput>('save_material', { input });
 }
 
-export async function listMaterials(): Promise<MaterialSummary[]> {
-  return invoke<MaterialSummary[]>('list_materials');
+export async function listMaterials(includeChildren = false): Promise<MaterialSummary[]> {
+  return invoke<MaterialSummary[]>('list_materials', { includeChildren });
 }
 
 export async function listChildMaterials(parentId: number): Promise<MaterialSummary[]> {
@@ -165,8 +165,14 @@ export async function loadMaterial(materialId: number): Promise<MaterialFull | n
   return invoke<MaterialFull | null>('load_material', { materialId });
 }
 
-export async function parseEpub(path: string): Promise<EpubChapter[]> {
-  return invoke<EpubChapter[]>('parse_epub', { path });
+export interface EpubReport {
+  chapters: EpubChapter[];
+  skipped_short: number;
+  errors: string[];
+}
+
+export async function parseEpub(path: string): Promise<EpubReport> {
+  return invoke<EpubReport>('parse_epub', { path });
 }
 
 export async function materialsForWord(lemma: string): Promise<MaterialForWord[]> {
@@ -492,6 +498,7 @@ export interface LearningStatsIpc {
   known_count: number;
   known_by_source: SourceCountIpc[];
   due_now: number;
+  new_available_count: number;
   scheduled_total: number;
   reviews_by_day: DayReviewsIpc[];
   reviews_today: number;
