@@ -697,6 +697,37 @@ async fn t01_t03_review_operations_are_idempotent_and_stale_revision_loses_witho
 }
 
 #[tokio::test]
+async fn capture_returns_actual_classification_and_keeps_known_words() {
+    let (_dir, conn) = setup().await;
+    for (lemma, state, expected) in [
+        ("familiar", "known", "known"),
+        ("fresh", "unknown", "learning"),
+    ] {
+        conn.execute(
+            "INSERT INTO words (lemma, state, state_source, created_at, updated_at) VALUES (?1, ?2, 'test', ?3, ?3)",
+            turso::params![lemma, state, NOW],
+        ).await.unwrap();
+        let outcome = add_learning_card_on_conn(
+            &conn,
+            &AddLearningCardInput {
+                operation_id: lemma.into(),
+                input_fingerprint: lemma.into(),
+                lemma: lemma.into(),
+                card_kind: None,
+                prompt: serde_json::json!({"gloss": "meaning"}),
+                now_ms: NOW,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(outcome).unwrap()["word_state"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn t02_same_operation_id_same_fingerprint_but_different_payload_is_rejected() {
     let (_dir, conn) = setup().await;
     let first = AddLearningCardInput {

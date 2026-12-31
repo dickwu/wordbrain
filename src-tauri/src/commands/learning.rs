@@ -68,9 +68,13 @@ pub async fn resume_learning_session(
         .map_err(|e| format!("resume_learning_session: {e}"))?
         .lock()
         .await;
-    db::learning::resume_active_session_on_conn(&conn, input.session_id.as_deref())
-        .await
-        .map_err(|e| format!("resume_learning_session: {e}"))
+    db::learning::resume_active_session_on_conn(
+        &conn,
+        input.session_id.as_deref(),
+        &input.learning_day,
+    )
+    .await
+    .map_err(|e| format!("resume_learning_session: {e}"))
 }
 
 #[tauri::command]
@@ -126,6 +130,7 @@ pub async fn record_practice_attempt(
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct ResumeLearningSessionInput {
+    pub learning_day: String,
     pub session_id: Option<String>,
     pub timezone: String,
     pub now_ms: i64,
