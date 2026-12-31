@@ -16,9 +16,19 @@ export function UpdateChecker() {
   const [appVersion, setAppVersion] = useState<string>('');
   const [checking, setChecking] = useState(false);
   const [hasUpdate, setHasUpdate] = useState(false);
+  const [installed, setInstalled] = useState(false);
+  const loadingSettings = useSettingsStore((s) => s.loading);
   const autoUpdateEnabled = useSettingsStore((s) => s.autoUpdateEnabled);
   const { message, modal } = App.useApp();
   const promptedVersionRef = useRef<string | null>(null);
+
+  const restart = useCallback(async () => {
+    try {
+      await relaunch();
+    } catch (err) {
+      message.error({ content: `Update installed. Restart failed: ${err}`, key: 'wb-update' });
+    }
+  }, [message]);
 
   const promptUpdate = useCallback(
     (update: Update) => {
@@ -35,8 +45,10 @@ export function UpdateChecker() {
           try {
             await update.downloadAndInstall();
             message.success({ content: 'Update installed. Restarting…', key: 'wb-update' });
-            await relaunch();
+            setInstalled(true);
+            await restart();
           } catch (err) {
+            promptedVersionRef.current = null;
             message.error({ content: `Update failed: ${err}`, key: 'wb-update' });
           }
         },
@@ -46,7 +58,7 @@ export function UpdateChecker() {
         },
       });
     },
-    [message, modal]
+    [message, modal, restart]
   );
 
   const runCheck = useCallback(
@@ -93,7 +105,7 @@ export function UpdateChecker() {
   // Silent auto-checks, gated on the user's preference. Manual clicks ignore this.
   useEffect(() => {
     if (!isTauri()) return;
-    if (!autoUpdateEnabled) return;
+    if (loadingSettings || installed || !autoUpdateEnabled) return;
     const startup = window.setTimeout(() => {
       void runCheck({ silent: true });
     }, AUTO_CHECK_DELAY_MS);
@@ -104,7 +116,14 @@ export function UpdateChecker() {
       window.clearTimeout(startup);
       window.clearInterval(interval);
     };
-  }, [autoUpdateEnabled, runCheck]);
+  }, [autoUpdateEnabled, loadingSettings, installed, runCheck]);
+
+  if (installed)
+    return (
+      <Button size="small" onClick={() => void restart()}>
+        Restart to finish update
+      </Button>
+    );
 
   return (
     <Tooltip title="Check for updates">

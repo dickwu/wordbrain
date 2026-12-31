@@ -140,7 +140,10 @@ export function AiPanel() {
     if (aiProvider !== 'openai' || codexModels.length === 0) return;
     if (codexModels.some((model) => model.id === aiModel)) return;
     const nextModel = codexModels.find((model) => model.supportedInApi) ?? codexModels[0];
-    if (nextModel) void setAiModel('openai', nextModel.id);
+    if (nextModel)
+      void setAiModel('openai', nextModel.id).catch((err) =>
+        message.error(`Could not save AI preference: ${err}`)
+      );
   }, [aiProvider, aiModel, codexModels, setAiModel]);
 
   const onSaveKey = async (provider: string, value: string) => {
@@ -324,7 +327,11 @@ export function AiPanel() {
               size="small"
               value={aiProvider}
               options={AI_PROVIDER_OPTIONS}
-              onChange={(value) => void setAiProvider(value as AiProvider)}
+              onChange={(value) =>
+                void setAiProvider(value as AiProvider).catch((err) =>
+                  message.error(`Could not save AI preference: ${err}`)
+                )
+              }
               style={{ width: 120 }}
             />
             <Select
@@ -332,7 +339,11 @@ export function AiPanel() {
               value={aiModel}
               loading={aiProvider === 'openai' && modelsBusy}
               options={openAiModelOptions}
-              onChange={(value) => void setAiModel(aiProvider, value)}
+              onChange={(value) =>
+                void setAiModel(aiProvider, value).catch((err) =>
+                  message.error(`Could not save AI preference: ${err}`)
+                )
+              }
               style={{ minWidth: 190 }}
             />
             <Button

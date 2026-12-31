@@ -49,14 +49,8 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
   formRecallEnabled: false,
   learningTimezone: defaultLearningTimezone(),
   setAutoUpdate: async (v) => {
+    if (isTauri()) await setSetting(AUTO_UPDATE_KEY, v);
     set({ autoUpdateEnabled: v });
-    if (isTauri()) {
-      try {
-        await setSetting(AUTO_UPDATE_KEY, v);
-      } catch (err) {
-        console.error('[wordbrain] persist auto-update setting failed', err);
-      }
-    }
   },
   setDailyLearningBudgetMinutes: async (minutes) => {
     const prev = get().dailyLearningBudgetMinutes;
@@ -101,28 +95,16 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
     }
   },
   setAiProvider: async (provider) => {
+    if (isTauri()) await setSetting(AI_PROVIDER_KEY, provider);
     set({ aiProvider: provider });
-    if (isTauri()) {
-      try {
-        await setSetting(AI_PROVIDER_KEY, provider);
-      } catch (err) {
-        console.error('[wordbrain] persist AI provider setting failed', err);
-      }
-    }
   },
   setAiModel: async (provider, model) => {
     const next = {
       ...get().aiModels,
       [provider]: normalizeAiModel(provider, model),
     };
+    if (isTauri()) await setSetting(AI_MODELS_KEY, next);
     set({ aiModels: next });
-    if (isTauri()) {
-      try {
-        await setSetting(AI_MODELS_KEY, next);
-      } catch (err) {
-        console.error('[wordbrain] persist AI model setting failed', err);
-      }
-    }
   },
   hydrate: async () => {
     if (!isTauri()) {

@@ -97,3 +97,13 @@ describe('settingsStore', () => {
     expect(mod.useSettingsStore.getState().loading).toBe(false);
   });
 });
+
+it('propagates failed writes and retains the last saved preferences', async () => {
+  invokeMock.mockRejectedValue(new Error('disk full'));
+  const { useSettingsStore } = await import('../settingsStore');
+  const state = useSettingsStore.getState();
+  await expect(state.setAutoUpdate(false)).rejects.toThrow('disk full');
+  await expect(state.setAiProvider('ollama')).rejects.toThrow('disk full');
+  await expect(state.setAiModel('openai', 'new')).rejects.toThrow('disk full');
+  expect(useSettingsStore.getState()).toEqual(state);
+});
