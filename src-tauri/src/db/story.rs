@@ -1367,6 +1367,8 @@ mod tests {
             count, 1,
             "replay must not insert a duplicate story material"
         );
+        // Turso >= 0.7 refuses execute_batch while a statement on this connection is still open.
+        drop(rows);
 
         begin_story_generation_on_conn(&conn, "story-generation-op-2", "fp-retry")
             .await
@@ -1645,6 +1647,7 @@ mod tests {
             .unwrap();
         let attempts: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
         assert_eq!(attempts, 1);
+        drop(rows);
 
         let mut rows = conn
             .query(
@@ -1655,6 +1658,7 @@ mod tests {
             .unwrap();
         let usage_count: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
         assert_eq!(usage_count, 1);
+        drop(rows);
 
         let mut rows = conn
             .query(
@@ -1665,6 +1669,8 @@ mod tests {
             .unwrap();
         let usage_rows: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
         assert_eq!(usage_rows, 1);
+        // Turso >= 0.7 refuses execute_batch while a statement on this connection is still open.
+        drop(rows);
 
         let saved = save_story_explanation_on_conn(&conn, "story-attempt-1", "updated explanation")
             .await
