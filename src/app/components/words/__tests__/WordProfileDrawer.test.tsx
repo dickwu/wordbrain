@@ -266,6 +266,14 @@ describe('WordProfileDrawer', () => {
     expect(onOpenMaterial.mock.calls[0][0].material_id).toBe(12);
   });
 
+  it('routes unscheduled words to focus selection before adding them', async () => {
+    invokeMock.mockResolvedValueOnce({ ...PROFILE_FIXTURE, srs: null, srs_cards: [] });
+    const { onLookup } = await renderDrawer();
+    fireEvent.click(screen.getByRole('button', { name: /choose focus/i }));
+    expect(onLookup).toHaveBeenCalledWith('serendipity');
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'add_to_srs')).toBe(false);
+  });
+
   it('opens the dictionary from the actions row', async () => {
     const { onLookup } = await renderDrawer();
     fireEvent.click(screen.getByText('Dictionary'));

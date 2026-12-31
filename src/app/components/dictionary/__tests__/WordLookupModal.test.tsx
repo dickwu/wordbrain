@@ -118,6 +118,42 @@ describe('WordLookupModal SRS controls', () => {
     );
   });
 
+  it('isolates the typed focus and ignores late results when switching words', async () => {
+    vi.mocked(isInSrs).mockResolvedValue(false);
+    const onAddToLearning = vi.fn();
+    let finish!: () => void;
+    vi.mocked(lookupRemoteDictionary)
+      .mockReset()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve({ query: 'run', entries: [], elapsed_ms: 1 });
+          })
+      );
+    renderModal('run', { surface: 'running', autoSearch: true, onAddToLearning });
+    fireEvent.change(await screen.findByLabelText('Focus sense'), {
+      target: { value: 'move quickly' },
+    });
+    fireEvent.change(screen.getByLabelText('Accepted answers'), { target: { value: 'jog' } });
+    await waitFor(() => expect(finish).toBeDefined());
+    fireEvent.change(screen.getByPlaceholderText('Look up a word'), { target: { value: 'walk' } });
+    finish();
+    const focus = (await screen.findByLabelText('Focus sense')) as HTMLInputElement;
+    expect(focus.value).toBe('');
+    expect((screen.getByLabelText('Accepted answers') as HTMLInputElement).value).toBe('');
+    fireEvent.change(focus, { target: { value: 'go by foot' } });
+    fireEvent.click(screen.getByRole('button', { name: /add to learning/i }));
+    expect(onAddToLearning).toHaveBeenCalledWith(
+      expect.objectContaining({
+        lemma: 'walk',
+        surface: 'walk',
+        focus_sense: 'go by foot',
+        accepted_answers: [],
+        prompt_snapshot: { query: 'walk', html: null, text: null },
+      })
+    );
+  });
+
   it('reports existing learning cards without claiming the focus was replaced', async () => {
     const onAddToLearning = vi.fn(async () => ({ already_scheduled: true }));
     vi.mocked(isInSrs).mockResolvedValue(false);

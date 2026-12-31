@@ -126,6 +126,7 @@ export function WordLookupModal({
   const [learningNotice, setLearningNotice] = useState<string | null>(null);
   const [srsStatus, setSrsStatus] = useState<{ lemma: string; inSrs: boolean } | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const requestId = useRef(0);
   const ranAutoRef = useRef(false);
   // The last query we actually issued a lookup for. Lets the debounced
   // auto-search skip queries already shown — the on-mount autoSearch path,
@@ -145,9 +146,11 @@ export function WordLookupModal({
   );
 
   const activeEntry = result?.entries[activeEntryIndex] ?? null;
-  const lookupLemma = normalizeLookupQuery(query);
-  const actionLemma = lookupLemma || normalizeLookupQuery(initialQuery);
-  const surfaceLabel = surface?.trim() || query.trim() || actionLemma;
+  const actionLemma = normalizeLookupQuery(query);
+  const surfaceLabel =
+    actionLemma === normalizeLookupQuery(initialQuery)
+      ? surface?.trim() || query.trim()
+      : query.trim();
   const canIgnoreName = Boolean(actionLemma && surfaceLabel && looksLikeNameToken(surfaceLabel));
   const srsStatusMatchesAction = srsStatus?.lemma === actionLemma;
   const actionLemmaInSrs = Boolean(srsStatusMatchesAction && srsStatus?.inSrs);
@@ -200,14 +203,28 @@ export function WordLookupModal({
     };
   }, [visible, actionLemma]);
 
+  const changeTarget = (nextQuery: string, slug: string | null) => {
+    ++requestId.current;
+    setQuery(nextQuery);
+    setSelectedDictionarySlug(slug);
+    setLoading(false);
+    setResult(null);
+    setActiveEntryIndex(0);
+    setErr(null);
+    lastLookupRef.current = '';
+    if (nextQuery.trim() !== query.trim() || slug !== selectedDictionarySlug) {
+      setFocusSense('');
+      setAcceptedAnswers('');
+      setLearningNotice(null);
+    }
+  };
+
   const runLookup = async (
     overrideQuery?: string,
     opts?: { dictionarySlug?: string | null; pushHistory?: boolean }
   ) => {
     const trimmed = (overrideQuery ?? query).trim();
     if (!trimmed) return;
-    lastLookupRef.current = trimmed;
-    await recordLookupHistoryPersisted(trimmed);
     const dictionarySlug =
       opts && Object.prototype.hasOwnProperty.call(opts, 'dictionarySlug')
         ? (opts.dictionarySlug ?? null)
@@ -225,24 +242,24 @@ export function WordLookupModal({
         ].slice(-20)
       );
     }
-    setQuery(trimmed);
-    if (opts && Object.prototype.hasOwnProperty.call(opts, 'dictionarySlug')) {
-      setSelectedDictionarySlug(dictionarySlug);
-    }
+    changeTarget(trimmed, dictionarySlug);
+    const id = requestId.current;
+    lastLookupRef.current = trimmed;
     setLoading(true);
-    setErr(null);
     try {
+      await recordLookupHistoryPersisted(trimmed);
+      if (id !== requestId.current) return;
       const limit = 4;
       const next = await lookupRemoteDictionary(trimmed, {
         dictionarySlug,
         limit,
       });
-      setResult(next);
-      setActiveEntryIndex(0);
+      if (id !== requestId.current) return;
+      if (next.query.trim().toLowerCase() === trimmed.toLowerCase()) setResult(next);
     } catch (e) {
-      setErr(String(e));
+      if (id === requestId.current) setErr(String(e));
     } finally {
-      setLoading(false);
+      if (id === requestId.current) setLoading(false);
     }
   };
 
@@ -357,6 +374,7 @@ export function WordLookupModal({
   };
 
   const navigateLinkedEntry = (nextQuery: string, dictionarySlug?: string) => {
+    if (addingToSrs) return;
     const trimmed = nextQuery.trim();
     if (!trimmed) return;
     void runLookup(trimmed, {
@@ -369,9 +387,8 @@ export function WordLookupModal({
     const previous = entryHistory[entryHistory.length - 1];
     if (!previous) return;
     setEntryHistory((items) => items.slice(0, -1));
-    setQuery(previous.query);
+    changeTarget(previous.query, previous.selectedDictionarySlug);
     lastLookupRef.current = previous.query.trim();
-    setSelectedDictionarySlug(previous.selectedDictionarySlug);
     setResult(previous.result);
     setActiveEntryIndex(previous.activeEntryIndex);
     setErr(null);
@@ -415,12 +432,14 @@ export function WordLookupModal({
             value={selectedDictionarySlug ?? 'all'}
             style={{ width: '100%' }}
             options={dictionaryOptions}
-            onChange={(value) => setSelectedDictionarySlug(value === 'all' ? null : value)}
+            disabled={addingToSrs}
+            onChange={(value) => changeTarget(query, value === 'all' ? null : value)}
           />
           <Space.Compact style={{ width: '100%' }}>
             <Input
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              disabled={addingToSrs}
+              onChange={(e) => changeTarget(e.target.value, selectedDictionarySlug)}
               onPressEnter={() => void runLookup()}
               placeholder="Look up a word"
               autoFocus
@@ -439,7 +458,7 @@ export function WordLookupModal({
 
         <Space wrap>
           {entryHistory.length > 0 && (
-            <Button icon={<ArrowLeftOutlined />} onClick={goBack}>
+            <Button icon={<ArrowLeftOutlined />} disabled={addingToSrs} onClick={goBack}>
               Back
             </Button>
           )}

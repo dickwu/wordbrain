@@ -15,7 +15,6 @@ import {
   Typography,
 } from 'antd';
 import {
-  addToSrs,
   isTauri,
   updateLearningCardPrompt,
   wordProfile,
@@ -26,7 +25,6 @@ import {
 } from '@/app/lib/ipc';
 import { setWordState as setWordStateIpc } from '@/app/lib/words/api';
 import { useWordStore } from '@/app/stores/wordStore';
-import { refreshDueCount } from '@/app/stores/srsStore';
 import { refreshLearningCount } from '@/app/stores/learningStore';
 
 const { Text, Paragraph } = Typography;
@@ -171,32 +169,10 @@ export function WordProfileDrawer({
     void reload(lemma);
   }, [lemma, reload]);
 
-  const onAddToSrs = useCallback(async () => {
-    if (!lemma) return;
-    setMutating(true);
-    try {
-      const out = await addToSrs(lemma);
-      message.success(
-        out.already_scheduled ? (
-          <span>
-            <strong>{lemma}</strong> is already in the review queue
-          </span>
-        ) : (
-          <span>
-            <strong>{lemma}</strong> added to the review queue
-          </span>
-        )
-      );
-      useWordStore.getState().setState(lemma, 'learning');
-      void refreshDueCount();
-      void refreshLearningCount();
-      await reload(lemma);
-    } catch (e) {
-      message.error(`add_to_srs failed: ${e}`);
-    } finally {
-      setMutating(false);
-    }
-  }, [lemma, message, reload]);
+  const chooseFocus = (word: string) => {
+    onClose();
+    onLookup?.(word);
+  };
 
   const onSetState = useCallback(
     async (state: 'known' | 'learning') => {
@@ -317,18 +293,10 @@ export function WordProfileDrawer({
         >
           <div style={{ display: 'flex', gap: 8, justifyContent: 'center' }}>
             {onLookup && (
-              <button type="button" className="btn ghost sm" onClick={() => onLookup(lemma)}>
-                Look up
+              <button type="button" className="btn primary sm" onClick={() => chooseFocus(lemma)}>
+                Look up and choose focus
               </button>
             )}
-            <button
-              type="button"
-              className="btn primary sm"
-              disabled={mutating}
-              onClick={onAddToSrs}
-            >
-              Add to review queue
-            </button>
           </div>
         </Empty>
       )}
@@ -356,25 +324,25 @@ export function WordProfileDrawer({
           </div>
 
           <div className="wpd-actions">
-            {onLookup && (
-              <button
-                type="button"
-                className="btn ghost sm"
-                onClick={() => onLookup(profile.lemma)}
-              >
-                Dictionary
-              </button>
-            )}
-            {!profile.srs && profile.state !== 'known' && (
-              <button
-                type="button"
-                className="btn primary sm"
-                disabled={mutating}
-                onClick={onAddToSrs}
-              >
-                Add to review queue
-              </button>
-            )}
+            {onLookup &&
+              (!profile.srs && profile.state !== 'known' ? (
+                <button
+                  type="button"
+                  className="btn primary sm"
+                  disabled={mutating}
+                  onClick={() => chooseFocus(profile.lemma)}
+                >
+                  Look up and choose focus
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  onClick={() => onLookup(profile.lemma)}
+                >
+                  Dictionary
+                </button>
+              ))}
             {profile.state !== 'known' && (
               <button
                 type="button"
