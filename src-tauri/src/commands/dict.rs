@@ -11,6 +11,10 @@ use crate::keys::KeyVault;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DictionaryLookupEntry {
+    /// API `lookup_key`; empty when an older server omits it.
+    pub lookup_key: String,
+    /// API `dictionary_slug`; empty when an older server omits it.
+    pub dictionary_slug: String,
     pub dictionary_id: i64,
     pub dictionary_name: String,
     pub headword: String,
@@ -79,6 +83,10 @@ struct RemoteDictionaryListResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 struct RemoteDictionaryLookupEntry {
+    #[serde(default)]
+    lookup_key: String,
+    #[serde(default)]
+    dictionary_slug: String,
     dictionary_id: i64,
     dictionary_name: String,
     headword: String,
@@ -234,6 +242,8 @@ pub async fn lookup_remote_dictionary(
             .entries
             .into_iter()
             .map(|entry| DictionaryLookupEntry {
+                lookup_key: entry.lookup_key,
+                dictionary_slug: entry.dictionary_slug,
                 dictionary_id: entry.dictionary_id,
                 dictionary_name: entry.dictionary_name,
                 headword: entry.headword,
@@ -465,6 +475,186 @@ fn dictionary_api_asset_base_url(server_url: &str) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Dictionary miss reports (POST /api/v1/reports)
+// ---------------------------------------------------------------------------
+
+const REPORT_CLIENT: &str = "words";
+const REPORT_QUERY_MAX_CHARS: usize = 200;
+const REPORT_EXPECTED_MAX_CHARS: usize = 200;
+const REPORT_NOTE_MAX_CHARS: usize = 1000;
+const REPORT_RETURNED_MAX: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictionaryMissKind {
+    NotFound,
+    WrongResult,
+    BadRender,
+    Other,
+}
+
+impl DictionaryMissKind {
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value.map(str::trim).filter(|v| !v.is_empty()) {
+            None | Some("not_found") => Ok(Self::NotFound),
+            Some("wrong_result") => Ok(Self::WrongResult),
+            Some("bad_render") => Ok(Self::BadRender),
+            Some("other") => Ok(Self::Other),
+            Some(other) => Err(format!("unknown dictionary report kind: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DictionaryMissReportInput {
+    pub query: String,
+    pub dictionary: Option<String>,
+    pub kind: Option<String>,
+    pub expected: Option<String>,
+    pub note: Option<String>,
+    pub returned: Option<Vec<String>>,
+}
+
+/// JSON body for `POST /api/v1/reports`. Absent optional fields are omitted
+/// entirely: the API rejects `null` values and unknown fields with 400.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct DictionaryMissReportPayload {
+    query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dictionary: Option<String>,
+    kind: DictionaryMissKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    client: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    returned: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DictionaryMissReportStatus {
+    /// The API recorded the report (201), or its per-query daily budget is
+    /// exhausted (429), which callers may ignore.
+    Recorded,
+    /// No dictionary API is configured/enabled; nothing was sent.
+    Skipped,
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+fn clean_optional(value: Option<&str>, max_chars: usize) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(trimmed, max_chars).trim_end().to_string()).filter(|v| !v.is_empty())
+}
+
+/// Import slug: lowercase ASCII letters, digits, `-` or `_`. Anything else is
+/// dropped rather than sent, since the API would reject it with 400.
+fn clean_dictionary_slug(value: Option<&str>) -> Option<String> {
+    let slug = value?.trim();
+    if slug.is_empty()
+        || !slug
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return None;
+    }
+    Some(slug.to_string())
+}
+
+fn build_dictionary_miss_report(
+    input: &DictionaryMissReportInput,
+) -> Result<DictionaryMissReportPayload, String> {
+    let query = clean_optional(Some(&input.query), REPORT_QUERY_MAX_CHARS)
+        .ok_or_else(|| "dictionary report query is empty".to_string())?;
+    let returned: Vec<String> = input
+        .returned
+        .iter()
+        .flatten()
+        .map(|key| key.trim())
+        .filter(|key| !key.is_empty())
+        .take(REPORT_RETURNED_MAX)
+        .map(str::to_string)
+        .collect();
+    Ok(DictionaryMissReportPayload {
+        query,
+        dictionary: clean_dictionary_slug(input.dictionary.as_deref()),
+        kind: DictionaryMissKind::parse(input.kind.as_deref())?,
+        expected: clean_optional(input.expected.as_deref(), REPORT_EXPECTED_MAX_CHARS),
+        note: clean_optional(input.note.as_deref(), REPORT_NOTE_MAX_CHARS),
+        client: REPORT_CLIENT,
+        returned: if returned.is_empty() {
+            None
+        } else {
+            Some(returned)
+        },
+    })
+}
+
+fn dictionary_report_request(
+    resolved: &DictionaryApiResolved,
+    payload: &DictionaryMissReportPayload,
+) -> Result<reqwest::RequestBuilder, String> {
+    let url = format!("{}/api/v1/reports", resolved.server_url);
+    Ok(dictionary_api_http_client()?
+        .post(url)
+        .bearer_auth(&resolved.api_key)
+        .json(payload))
+}
+
+async fn send_dictionary_miss_report(
+    resolved: &DictionaryApiResolved,
+    payload: &DictionaryMissReportPayload,
+) -> Result<(), String> {
+    let response = dictionary_report_request(resolved, payload)?
+        .send()
+        .await
+        .map_err(|e| format!("dictionary API report request: {e}"))?;
+    let status = response.status();
+    if status.is_success() || status.as_u16() == 429 {
+        Ok(())
+    } else {
+        Err(format!("dictionary API report failed: HTTP {status}"))
+    }
+}
+
+/// Report a lookup miss or problem to the configured dictionary API, only when
+/// the user chooses to send a report. Lookups never report automatically.
+/// Returns `skipped` (without contacting anything) when the dictionary API is
+/// disabled or not configured.
+#[tauri::command]
+pub async fn report_dictionary_miss(
+    vault: State<'_, KeyVault>,
+    query: String,
+    dictionary: Option<String>,
+    kind: Option<String>,
+    expected: Option<String>,
+    note: Option<String>,
+    returned: Option<Vec<String>>,
+) -> Result<DictionaryMissReportStatus, String> {
+    let input = DictionaryMissReportInput {
+        query,
+        dictionary,
+        kind,
+        expected,
+        note,
+        returned,
+    };
+    let payload = build_dictionary_miss_report(&input)?;
+    let Some(resolved) = dictionary_api_resolved(&vault, false).await? else {
+        return Ok(DictionaryMissReportStatus::Skipped);
+    };
+    send_dictionary_miss_report(&resolved, &payload).await?;
+    Ok(DictionaryMissReportStatus::Recorded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -565,5 +755,207 @@ mod tests {
         assert_eq!(dictionaries[0].slug, "oald");
         assert_eq!(dictionaries[0].index_uid, "dict_oald");
         assert_eq!(dictionaries[0].entry_count, 12);
+    }
+    use super::{
+        build_dictionary_miss_report, dictionary_report_request, send_dictionary_miss_report,
+        DictionaryMissKind, DictionaryMissReportInput,
+    };
+
+    #[test]
+    fn miss_report_payload_sets_client_and_omits_absent_fields() {
+        let payload = build_dictionary_miss_report(&DictionaryMissReportInput {
+            query: "  recieve ".into(),
+            kind: Some("wrong_result".into()),
+            expected: Some("   ".into()),
+            note: None,
+            dictionary: None,
+            returned: Some(vec![]),
+        })
+        .unwrap();
+        let json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"query": "recieve", "kind": "wrong_result", "client": "words"})
+        );
+        assert!(!serde_json::to_string(&payload).unwrap().contains("null"));
+    }
+
+    #[test]
+    fn miss_report_payload_defaults_kind_and_includes_feedback() {
+        let payload = build_dictionary_miss_report(&DictionaryMissReportInput {
+            query: "Recieve".into(),
+            dictionary: Some("oald".into()),
+            expected: Some(" receive ".into()),
+            note: Some("Only got relieve".into()),
+            returned: Some(vec!["relieve".into(), "  ".into(), "relief".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(payload.kind, DictionaryMissKind::NotFound);
+        assert_eq!(
+            serde_json::to_value(&payload).unwrap(),
+            serde_json::json!({
+                "query": "Recieve",
+                "dictionary": "oald",
+                "kind": "not_found",
+                "expected": "receive",
+                "note": "Only got relieve",
+                "client": "words",
+                "returned": ["relieve", "relief"]
+            })
+        );
+    }
+
+    #[test]
+    fn miss_report_payload_truncates_to_api_limits_by_chars() {
+        let payload = build_dictionary_miss_report(&DictionaryMissReportInput {
+            query: "é".repeat(250),
+            expected: Some("x".repeat(300)),
+            note: Some("n".repeat(1500)),
+            returned: Some((0..30).map(|i| format!("k{i}")).collect()),
+            dictionary: Some("Not A Slug".into()),
+            kind: Some("bad_render".into()),
+        })
+        .unwrap();
+        assert_eq!(payload.query.chars().count(), 200);
+        assert_eq!(payload.expected.as_ref().unwrap().chars().count(), 200);
+        assert_eq!(payload.note.as_ref().unwrap().chars().count(), 1000);
+        assert_eq!(payload.returned.as_ref().unwrap().len(), 20);
+        assert_eq!(payload.dictionary, None);
+        assert_eq!(payload.kind, DictionaryMissKind::BadRender);
+    }
+
+    #[test]
+    fn miss_report_payload_rejects_blank_query_and_unknown_kind() {
+        assert!(build_dictionary_miss_report(&DictionaryMissReportInput {
+            query: "   ".into(),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(build_dictionary_miss_report(&DictionaryMissReportInput {
+            query: "word".into(),
+            kind: Some("bogus".into()),
+            ..Default::default()
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn manual_missing_word_report_includes_expected_and_note_without_returned() {
+        let payload = build_dictionary_miss_report(&DictionaryMissReportInput {
+            query: "missingword".into(),
+            dictionary: Some("oald".into()),
+            kind: Some("not_found".into()),
+            expected: Some("missing word".into()),
+            note: Some("Not in the dictionary".into()),
+            returned: Some(vec![]),
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&payload).unwrap(),
+            serde_json::json!({
+                "query": "missingword",
+                "dictionary": "oald",
+                "kind": "not_found",
+                "expected": "missing word",
+                "note": "Not in the dictionary",
+                "client": "words"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn miss_report_posts_json_with_bearer_token_and_treats_429_as_ok() {
+        let payload = build_dictionary_miss_report(&DictionaryMissReportInput {
+            query: "wordbrain-test".into(),
+            kind: Some("other".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => {
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    let mut bodies = Vec::new();
+                    for status in ["201 Created", "429 Too Many Requests", "401 Unauthorized"] {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            let n = stream.read(&mut chunk).await.unwrap();
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            let text = String::from_utf8_lossy(&buf).to_string();
+                            if let Some(idx) = text.find("\r\n\r\n") {
+                                let headers = text[..idx].to_lowercase();
+                                let len: usize = headers
+                                    .lines()
+                                    .find_map(|l| l.strip_prefix("content-length:"))
+                                    .and_then(|v| v.trim().parse().ok())
+                                    .unwrap_or(0);
+                                if buf.len() >= idx + 4 + len {
+                                    bodies.push(text);
+                                    break;
+                                }
+                            }
+                        }
+                        let body = "{}";
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                    }
+                    bodies
+                });
+                let resolved = DictionaryApiResolved {
+                    server_url: format!("http://{addr}"),
+                    api_key: "test-key".to_string(),
+                };
+                send_dictionary_miss_report(&resolved, &payload)
+                    .await
+                    .unwrap();
+                send_dictionary_miss_report(&resolved, &payload)
+                    .await
+                    .unwrap();
+                let err = send_dictionary_miss_report(&resolved, &payload)
+                    .await
+                    .unwrap_err();
+                assert!(err.contains("401"), "{err}");
+                let bodies = server.await.unwrap();
+                let first = bodies[0].to_lowercase();
+                assert!(first.starts_with("post /api/v1/reports "));
+                assert!(first.contains("\r\nauthorization: bearer test-key\r\n"));
+                let body = &bodies[0][bodies[0].find("\r\n\r\n").unwrap() + 4..];
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                    serde_json::json!({"query": "wordbrain-test", "kind": "other", "client": "words"})
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                let resolved = DictionaryApiResolved {
+                    server_url: "https://dictionary.test".into(),
+                    api_key: "test-key".into(),
+                };
+                let request = dictionary_report_request(&resolved, &payload)
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                assert_eq!(request.method(), reqwest::Method::POST);
+                assert_eq!(
+                    request.url().as_str(),
+                    "https://dictionary.test/api/v1/reports"
+                );
+                assert_eq!(request.headers()["authorization"], "Bearer test-key");
+                let body = request.body().unwrap().as_bytes().unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+                    serde_json::json!({"query": "wordbrain-test", "kind": "other", "client": "words"})
+                );
+            }
+            Err(err) => panic!("bind dictionary test server: {err}"),
+        }
     }
 }

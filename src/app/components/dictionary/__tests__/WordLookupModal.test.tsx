@@ -5,6 +5,7 @@ import { App as AntApp, ConfigProvider } from 'antd';
 vi.mock('@/app/lib/dict', () => ({
   listRemoteDictionaries: vi.fn(async () => []),
   lookupRemoteDictionary: vi.fn(),
+  reportDictionaryMiss: vi.fn(async () => 'recorded'),
 }));
 
 vi.mock('@/app/lib/ipc', () => ({
@@ -21,7 +22,11 @@ vi.mock('@/app/lib/ipc', () => ({
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { isInSrs, markKnownIpc, isTauri } from '@/app/lib/ipc';
-import { lookupRemoteDictionary, listRemoteDictionaries } from '@/app/lib/dict';
+import {
+  lookupRemoteDictionary,
+  listRemoteDictionaries,
+  reportDictionaryMiss,
+} from '@/app/lib/dict';
 import { buildDictionaryFrameSrcDoc, WordLookupModal } from '../WordLookupModal';
 
 // Comfortably longer than the modal's AUTO_SEARCH_DEBOUNCE_MS (450ms) so a
@@ -277,6 +282,104 @@ describe('WordLookupModal auto-search', () => {
     await new Promise((resolve) => setTimeout(resolve, AUTO_SEARCH_SETTLE_MS));
 
     expect(lookupRemoteDictionary).not.toHaveBeenCalled();
+  });
+});
+
+describe('WordLookupModal manual dictionary reports', () => {
+  beforeEach(() => {
+    vi.mocked(isTauri).mockReturnValue(true);
+    vi.mocked(isInSrs).mockResolvedValue(false);
+    vi.mocked(lookupRemoteDictionary).mockReset();
+    vi.mocked(reportDictionaryMiss).mockClear();
+    vi.mocked(listRemoteDictionaries).mockResolvedValueOnce([
+      { slug: 'oald', name: 'Oxford', indexUid: 'oald', entryCount: 1, updatedAtMs: 0 },
+    ]);
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('shows Report missing word for an empty lookup and sends only on submit', async () => {
+    vi.mocked(lookupRemoteDictionary).mockResolvedValue({
+      query: 'zzmissing',
+      entries: [],
+      elapsed_ms: 1,
+    });
+    renderModal('zzmissing', { autoSearch: true });
+
+    const button = await screen.findByRole('button', { name: /report missing word/i });
+    expect(screen.queryByRole('button', { name: /report a problem/i })).toBeNull();
+    expect(reportDictionaryMiss).not.toHaveBeenCalled();
+
+    fireEvent.mouseDown(screen.getByRole('combobox'));
+    fireEvent.click(await screen.findByText('Oxford'));
+    await waitFor(() =>
+      expect(lookupRemoteDictionary).toHaveBeenCalledWith(
+        'zzmissing',
+        expect.objectContaining({ dictionarySlug: 'oald' })
+      )
+    );
+    await waitFor(() => expect(button.isConnected).toBe(false));
+
+    fireEvent.click(await screen.findByRole('button', { name: /report missing word/i }));
+    fireEvent.change(await screen.findByLabelText('Word you meant'), {
+      target: { value: 'missing' },
+    });
+    expect(reportDictionaryMiss).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /send report/i }));
+
+    await waitFor(() => expect(reportDictionaryMiss).toHaveBeenCalledTimes(1));
+    expect(reportDictionaryMiss).toHaveBeenCalledWith(
+      expect.objectContaining({
+        query: 'zzmissing',
+        dictionary: 'oald',
+        kind: 'not_found',
+        expected: 'missing',
+        returned: [],
+      })
+    );
+  });
+
+  it('keeps the wrong result and display problem options when entries exist', async () => {
+    vi.mocked(lookupRemoteDictionary).mockResolvedValue({
+      query: 'recieve',
+      elapsed_ms: 1,
+      entries: [
+        {
+          lookup_key: 'relieve',
+          dictionary_slug: 'oald',
+          dictionary_id: 1,
+          dictionary_name: 'Oxford',
+          headword: 'relieve',
+          definition_html: '<p>relieve</p>',
+          definition_page_html: '<article>relieve</article>',
+          definition_text: 'relieve',
+          asset_base_url: 'https://dict.example.test/',
+          resolved_from: null,
+        },
+      ],
+    });
+    renderModal('recieve', { autoSearch: true });
+
+    fireEvent.click(await screen.findByRole('button', { name: /report a problem/i }));
+    expect(await screen.findByRole('radio', { name: /wrong result/i })).toBeDefined();
+    expect(screen.getByRole('radio', { name: /display problem/i })).toBeDefined();
+    expect(screen.queryByRole('button', { name: /report missing word/i })).toBeNull();
+    expect(reportDictionaryMiss).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('radio', { name: /display problem/i }));
+    fireEvent.click(screen.getByRole('button', { name: /send report/i }));
+    await waitFor(() =>
+      expect(reportDictionaryMiss).toHaveBeenCalledWith(
+        expect.objectContaining({
+          query: 'recieve',
+          dictionary: 'oald',
+          kind: 'bad_render',
+          returned: ['relieve'],
+        })
+      )
+    );
   });
 });
 

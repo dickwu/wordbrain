@@ -5,6 +5,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from '@/app/lib/ipc';
 
 export interface DictionaryLookupEntry {
+  /** API lookup_key; absent/empty for older servers. */
+  lookup_key?: string;
+  /** API dictionary_slug; absent/empty for older servers. */
+  dictionary_slug?: string;
   dictionary_id: number;
   dictionary_name: string;
   headword: string;
@@ -105,4 +109,37 @@ export async function saveApiKey(provider: string, value: string): Promise<void>
 export async function listConfiguredProviders(): Promise<string[]> {
   if (!isTauri()) return [];
   return invoke<string[]>('list_configured_providers');
+}
+
+export type DictionaryMissKind = 'not_found' | 'wrong_result' | 'bad_render' | 'other';
+
+export interface DictionaryMissReportInput {
+  query: string;
+  dictionary?: string | null;
+  kind: DictionaryMissKind;
+  expected?: string | null;
+  note?: string | null;
+  returned?: string[];
+}
+
+/** `recorded` also covers the API's 429 daily budget, which is safe to ignore. */
+export type DictionaryMissReportStatus = 'recorded' | 'skipped';
+
+/**
+ * Report a lookup miss or problem to the dictionary API. Empty optional fields
+ * are dropped here so the backend never forwards blanks.
+ */
+export async function reportDictionaryMiss(
+  input: DictionaryMissReportInput
+): Promise<DictionaryMissReportStatus> {
+  if (!isTauri()) return 'skipped';
+  const returned = (input.returned ?? []).map((key) => key.trim()).filter(Boolean);
+  return invoke<DictionaryMissReportStatus>('report_dictionary_miss', {
+    query: input.query,
+    dictionary: input.dictionary?.trim() || null,
+    kind: input.kind,
+    expected: input.expected?.trim() || null,
+    note: input.note?.trim() || null,
+    returned: returned.length > 0 ? returned.slice(0, 20) : null,
+  });
 }

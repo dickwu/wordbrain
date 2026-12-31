@@ -4,6 +4,12 @@ All notable changes to WordBrain are documented in this file. Format loosely fol
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Dictionary lookup: you can manually report problems to dictionary-api — "Report missing word" when a lookup finds nothing, or "Report a problem" on a result to flag a wrong result or display problem. Nothing is reported automatically.
+
 ## [0.3.2] — 2026-12-31
 
 ### Changed

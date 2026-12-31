@@ -42,6 +42,7 @@ import {
 import { refreshDueCount } from '@/app/stores/srsStore';
 import { looksLikeNameToken, useWordStore } from '@/app/stores/wordStore';
 import { DictionaryEntryFrame } from './DictionaryEntryFrame';
+import { DictionaryMissReport } from './DictionaryMissReport';
 
 const { Text, Title } = Typography;
 
@@ -550,6 +551,7 @@ export function WordLookupModal({
           onEntryChange={setActiveEntryIndex}
           onNavigateEntry={navigateLinkedEntry}
           onOpenSettings={onOpenSettings ? openSettings : undefined}
+          dictionarySlug={selectedDictionarySlug}
         />
       </Space>
     </Modal>
@@ -567,6 +569,7 @@ interface DictionaryApiPaneProps {
   onEntryChange: (index: number) => void;
   onNavigateEntry: (query: string, dictionarySlug?: string) => void;
   onOpenSettings?: () => void;
+  dictionarySlug: string | null;
 }
 
 function DictionaryApiPane({
@@ -580,6 +583,7 @@ function DictionaryApiPane({
   onEntryChange,
   onNavigateEntry,
   onOpenSettings,
+  dictionarySlug,
 }: DictionaryApiPaneProps) {
   if (loadingDictionaries) return <Spin size="small" />;
   if (dictionaries.length === 0) {
@@ -602,23 +606,51 @@ function DictionaryApiPane({
 
       {result && !loading && result.entries.length === 0 && (
         <Empty description={`No entry for "${result.query}"`}>
-          {onOpenSettings && (
-            <Button icon={<SettingOutlined />} onClick={onOpenSettings}>
-              Settings
-            </Button>
-          )}
+          <Space wrap>
+            {isTauri() && (
+              <DictionaryMissReport
+                key={`${result.query}\u0000${dictionarySlug ?? ''}`}
+                query={result.query}
+                dictionarySlug={dictionarySlug}
+                returned={[]}
+                missing
+              />
+            )}
+            {onOpenSettings && (
+              <Button icon={<SettingOutlined />} onClick={onOpenSettings}>
+                Settings
+              </Button>
+            )}
+          </Space>
         </Empty>
       )}
 
       {result && !loading && activeEntry && (
-        <DictionaryPage
-          entries={result.entries}
-          activeEntry={activeEntry}
-          activeEntryIndex={activeEntryIndex}
-          elapsedMs={result.elapsed_ms}
-          onEntryChange={onEntryChange}
-          onNavigateEntry={onNavigateEntry}
-        />
+        <>
+          <DictionaryPage
+            entries={result.entries}
+            activeEntry={activeEntry}
+            activeEntryIndex={activeEntryIndex}
+            elapsedMs={result.elapsed_ms}
+            onEntryChange={onEntryChange}
+            onNavigateEntry={onNavigateEntry}
+          />
+          {isTauri() && (
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 4 }}>
+              <DictionaryMissReport
+                key={`${result.query}\u0000${dictionarySlug ?? ''}`}
+                query={result.query}
+                dictionarySlug={
+                  dictionarySlug ??
+                  (activeEntry.dictionary_slug?.trim() ? activeEntry.dictionary_slug : null)
+                }
+                returned={result.entries
+                  .map((entry) => entry.lookup_key?.trim() || entry.headword)
+                  .filter(Boolean)}
+              />
+            </div>
+          )}
+        </>
       )}
     </div>
   );

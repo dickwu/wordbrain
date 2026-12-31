@@ -77,6 +77,7 @@ pub fn run() {
             commands::dict::test_dictionary_api_config,
             commands::dict::list_remote_dictionaries,
             commands::dict::lookup_remote_dictionary,
+            commands::dict::report_dictionary_miss,
             commands::dict::record_lookup_history,
             commands::dict::list_lookup_history,
             commands::dict::remove_lookup_history_word,
