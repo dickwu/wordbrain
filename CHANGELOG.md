@@ -8,7 +8,7 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Updated JavaScript and Rust dependencies.
+- Updated JavaScript and Rust dependencies, including the Turso database engine (0.6.1 → 0.9.0-pre.13, a pre-release).
 
 ### Fixed
 
