@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, Empty, Input, Radio } from 'antd';
 import { Icons } from '@/app/components/shell/Icons';
+import type { LearningPromptSnapshot } from '@/app/lib/learning';
 import { type SrsRating } from '@/app/lib/srs';
 import type {
   CardKind,
@@ -16,8 +17,9 @@ import type {
 
 export interface LearningReviewItem extends Omit<
   LearningPlanItem,
-  'card_kind' | 'activity' | 'expected_revision'
+  'card_kind' | 'activity' | 'expected_revision' | 'prompt'
 > {
+  prompt: LearningPromptSnapshot & { cloze_text?: string };
   attempt_id: string;
   card_kind: CardKind | null;
   activity: LearningActivity;
@@ -233,7 +235,7 @@ function DailyReviewSession({
 
   const submitRating = (rating: SrsRating) => {
     const outcome: PracticeOutcome = assisted && rating !== 'again' ? 'correct' : rating;
-    const attempt = baseAttempt(outcome, assisted && rating !== 'again' ? null : rating);
+    const attempt = baseAttempt(outcome, assisted || revealed ? null : rating);
     if (attempt) void onSubmit?.(attempt);
   };
 
@@ -329,7 +331,7 @@ function DailyReviewSession({
   const promptText = isFormRecall
     ? current.prompt.gloss?.trim() || current.prompt.focus_sense?.trim() || 'Recall the word form'
     : isContextCloze
-      ? clozeContext(current.prompt.context, current.lemma)
+      ? current.prompt.cloze_text || clozeContext(current.prompt.context, current.lemma)
       : current.lemma;
 
   return (
@@ -387,7 +389,7 @@ function DailyReviewSession({
                 ? 'Context cloze'
                 : 'Meaning recall'}
           </span>
-          <span className="chip">rev {current.prompt.card_revision}</span>
+          {!isContextCloze && <span className="chip">rev {current.prompt.card_revision}</span>}
           {current.due && current.due <= Date.now() && <span className="chip">due now</span>}
           <span className="chip">{formatDuration(current.estimated_ms)} budget</span>
           {current.prompt.prompt_version > 1 && (
@@ -489,7 +491,11 @@ function DailyReviewSession({
             >
               <div className="g-l">{g.l}</div>
               <div className="g-h mono">
-                {current.rating_previews ? formatPreview(current.rating_previews[g.k].due) : 'sync'}
+                {assisted || revealed || isContextCloze
+                  ? 'practice only'
+                  : current.rating_previews
+                    ? formatPreview(current.rating_previews[g.k].due)
+                    : 'sync'}
               </div>
             </button>
           ))}

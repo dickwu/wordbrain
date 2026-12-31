@@ -37,6 +37,21 @@ export interface LearningPromptSnapshot {
   provenance: string | null;
 }
 
+export interface ContextClozePrompt {
+  kind: 'context_cloze';
+  mode: 'sentence_cloze' | 'focus_gloss';
+  source: string;
+  target_hidden: boolean;
+  cloze_text: string;
+  focus_gloss?: string | null;
+  answer_snapshot: {
+    accepted_forms: string[];
+    gloss: string | null;
+    prompt_version: number | null;
+    focus_sense: string | { gloss?: string } | null;
+  };
+}
+
 export interface LearningPlanItem {
   item_id: string;
   word_id: number;
@@ -47,7 +62,7 @@ export interface LearningPlanItem {
   expected_revision: number | null;
   due: number | null;
   estimated_ms: number;
-  prompt: LearningPromptSnapshot;
+  prompt: LearningPromptSnapshot | ContextClozePrompt;
   status: LearningItemStatus;
   attempt_id?: string;
   card_snapshot?: PersistedCard | null;

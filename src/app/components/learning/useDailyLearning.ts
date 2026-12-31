@@ -1,6 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { useWordStore } from '@/app/stores/wordStore';
 import type {
   LearningCaptureInput,
   LearningCaptureOutcome,
@@ -84,6 +86,7 @@ const PENDING_SUBMISSION_PREFIX = 'learning:pending:';
 const REVEALED_ITEM_PREFIX = 'learning:revealed:';
 
 export function useDailyLearning(): UseDailyLearningResult {
+  const queryClient = useQueryClient();
   const [session, setSession] = useState<LearningSessionPlan | null>(null);
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -95,18 +98,14 @@ export function useDailyLearning(): UseDailyLearningResult {
     setError(null);
     try {
       const timezone = await resolveLearningTimezone(sessionTimezone);
+      const now = Date.now();
       const next = await resumeLearningSession({
         session_id: sessionId ?? null,
         timezone,
-        now_ms: Date.now(),
+        now_ms: now,
+        learning_day: learningDay(now, timezone),
       });
-      setSession(
-        (current) =>
-          next ??
-          (sessionId && current?.session_id === sessionId && current.status === 'paused'
-            ? current
-            : null)
-      );
+      setSession(next);
       return next;
     } catch (err) {
       setError(String(err));
@@ -118,6 +117,9 @@ export function useDailyLearning(): UseDailyLearningResult {
 
   const resume = useCallback(async () => {
     if (!isTauri()) return false;
+    if (session && session.learning_day !== learningDay(Date.now(), session.timezone)) {
+      return Boolean(await reload(null, session.timezone));
+    }
     if (session?.status === 'paused') {
       setLoading(true);
       setError(null);
@@ -152,7 +154,7 @@ export function useDailyLearning(): UseDailyLearningResult {
   }, [reload]);
 
   useEffect(() => {
-    if (!session || session.status === 'paused' || !isTauri()) return;
+    if (!session || session.status === 'completed' || !isTauri()) return;
     const nextDue = session.items
       .filter((item) => item.status === 'pending' && item.due !== null)
       .map((item) => item.due as number)
@@ -271,32 +273,33 @@ export function useDailyLearning(): UseDailyLearningResult {
     [submitAttempt]
   );
 
-  const captureTarget = useCallback(async (input: LearningCaptureInput) => {
-    if (!isTauri()) return;
-    setLoading(true);
-    setError(null);
-    const now = Date.now();
-    try {
-      const payload = {
-        operation_id: `capture:${input.lemma}:${now}`,
-        input_fingerprint: JSON.stringify(input),
-        ...input,
-        accepted_forms: input.accepted_answers,
-        now_ms: now,
-      };
-      const outcome = (await captureLearningTarget(payload)) as unknown;
-      if (isLearningSessionPlan(outcome)) {
-        setSession(outcome);
-        return;
+  const captureTarget = useCallback(
+    async (input: LearningCaptureInput) => {
+      if (!isTauri()) return;
+      setLoading(true);
+      setError(null);
+      const now = Date.now();
+      try {
+        const payload = {
+          operation_id: `capture:${input.lemma}:${now}`,
+          input_fingerprint: JSON.stringify(input),
+          ...input,
+          accepted_forms: input.accepted_answers,
+          now_ms: now,
+        };
+        const outcome = await captureLearningTarget(payload);
+        if (outcome.word_state) useWordStore.getState().setState(input.lemma, outcome.word_state);
+        void queryClient.invalidateQueries({ queryKey: ['words'] });
+        return outcome;
+      } catch (err) {
+        setError(String(err));
+        throw err;
+      } finally {
+        setLoading(false);
       }
-      if (isLearningCaptureOutcome(outcome)) return outcome;
-    } catch (err) {
-      setError(String(err));
-      throw err;
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    },
+    [queryClient]
+  );
 
   const enableFormRecallForItem = useCallback(
     async (item: LearningReviewItem) => {
@@ -426,20 +429,6 @@ function isValidTimezone(timezone: string): boolean {
   }
 }
 
-function isLearningSessionPlan(value: unknown): value is LearningSessionPlan {
-  return Boolean(
-    value &&
-    typeof value === 'object' &&
-    'session_id' in value &&
-    'items' in value &&
-    Array.isArray((value as { items?: unknown }).items)
-  );
-}
-
-function isLearningCaptureOutcome(value: unknown): value is LearningCaptureOutcome {
-  return Boolean(value && typeof value === 'object' && 'already_scheduled' in value);
-}
-
 function toPlanSummary(session: LearningSessionViewModel | null): DailyPlanSummary | null {
   if (!session) return null;
   const pending = session.items.filter((item) => item.status === 'pending');
@@ -501,9 +490,29 @@ function toSessionViewModel(session: LearningSessionPlan): LearningSessionViewMo
 function toReviewItem(item: LearningPlanItem, sessionId: string): LearningReviewItem {
   const enriched = item as EnrichedPlanItem;
   const card = extractCard(item);
-  const preview = card ? previewSchedule(card, Date.now()) : null;
+  const preview =
+    card && isRecallActivity(item.activity) ? previewSchedule(card, Date.now()) : null;
+  const prompt = item.prompt;
+
   return {
     ...item,
+    prompt:
+      'answer_snapshot' in prompt
+        ? {
+            accepted_forms: prompt.answer_snapshot.accepted_forms,
+            focus_sense:
+              typeof prompt.answer_snapshot.focus_sense === 'string'
+                ? prompt.answer_snapshot.focus_sense
+                : (prompt.answer_snapshot.focus_sense?.gloss ?? null),
+            gloss: prompt.answer_snapshot.gloss,
+            prompt_version: prompt.answer_snapshot.prompt_version ?? 1,
+            card_revision: card?.revision ?? 0,
+            part_of_speech: null,
+            context: null,
+            provenance: prompt.source,
+            cloze_text: [prompt.cloze_text, prompt.focus_gloss].filter(Boolean).join(' '),
+          }
+        : prompt,
     attempt_id: enriched.attempt_id ?? `attempt:${item.item_id}`,
     card_kind: item.card_kind,
     activity: item.activity,
@@ -532,6 +541,8 @@ function buildSubmission({
   sessionTimezone: string;
 }): PendingSubmission {
   if (
+    !attempt.assisted &&
+    !attempt.revealed_before_answer &&
     attempt.rating &&
     card &&
     item.card_kind &&

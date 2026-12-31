@@ -50,6 +50,7 @@ export interface AddLearningCardInput {
 }
 
 export interface AddLearningCardOutcome {
+  word_state?: 'known' | 'learning' | 'unknown' | null;
   word_id: number;
   card_kind: CardKind;
   revision: number;
@@ -59,6 +60,7 @@ export interface AddLearningCardOutcome {
 }
 
 export interface ResumeLearningSessionInput {
+  learning_day: string;
   session_id?: string | null;
   timezone: string;
   now_ms: number;

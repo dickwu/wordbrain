@@ -1,4 +1,7 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { useWordStore } from '@/app/stores/wordStore';
+import { ReviewSession } from '@/app/components/srs/ReviewSession';
+import { act, render as renderComponent, screen, waitFor, fireEvent } from '@testing-library/react';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { useDailyLearning } from '../useDailyLearning';
 import type { LearningCaptureInput } from '@/app/components/dictionary/WordLookupModal';
@@ -40,6 +43,11 @@ import {
 import { getSetting } from '@/app/lib/ipc';
 
 const now = 1_800_000_000_000;
+
+const client = new QueryClient();
+function render(children: React.ReactNode) {
+  return renderComponent(<QueryClientProvider client={client}>{children}</QueryClientProvider>);
+}
 
 function Harness() {
   const daily = useDailyLearning();
@@ -165,7 +173,7 @@ function baseSession(): TestSession {
     session_id: 'sess-1',
     policy_version: 'wordbrain-memory-v1',
     timezone: 'UTC',
-    learning_day: '2026-09-04',
+    learning_day: learningDay(now, 'UTC'),
     status: 'active' as const,
     created_at: now,
     updated_at: now,
@@ -244,6 +252,7 @@ describe('useDailyLearning', () => {
       operation_status: 'completed',
     });
     vi.mocked(captureLearningTarget).mockResolvedValue({
+      word_state: 'learning',
       word_id: 1,
       card_kind: 'meaning_recall',
       revision: 0,
@@ -276,6 +285,78 @@ describe('useDailyLearning', () => {
     delete (window as unknown as { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__;
     window.localStorage.clear();
     vi.restoreAllMocks();
+  });
+
+  it('uses the Rust cloze prompt and nested answers for a weak word', async () => {
+    vi.mocked(resumeLearningSession).mockResolvedValue(
+      session({
+        items: [
+          {
+            ...session().items[0]!,
+            activity: 'context_cloze',
+            card_kind: null,
+            reason: 'old_weak',
+            expected_revision: null,
+            card: null,
+            prompt: {
+              kind: 'context_cloze',
+              mode: 'sentence_cloze',
+              source: 'context',
+              cloze_text: 'The moment is _____.',
+              target_hidden: true,
+              answer_snapshot: {
+                accepted_forms: ['ephemeral'],
+                gloss: 'brief',
+                prompt_version: 1,
+                focus_sense: 'short-lived',
+              },
+            },
+          },
+        ],
+      })
+    );
+    function Review() {
+      const daily = useDailyLearning();
+      return <ReviewSession dailySession={daily.dailySession} />;
+    }
+    render(<Review />);
+    expect(await screen.findByText('The moment is _____.')).toBeDefined();
+    expect(screen.queryByText('ephemeral')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }));
+    expect(screen.getByText('accepts ephemeral')).toBeDefined();
+    expect(screen.getByText('Focus: short-lived')).toBeDefined();
+  });
+
+  it.each(['known', 'learning'] as const)(
+    'synchronizes the captured classification %s and invalidates words',
+    async (state) => {
+      client.setQueryData(['words', {}], []);
+      useWordStore.getState().hydrateFrom([]);
+      vi.mocked(captureLearningTarget).mockResolvedValueOnce({
+        word_state: state,
+        word_id: 1,
+        card_kind: 'meaning_recall',
+        revision: 0,
+        schedule_epoch: 0,
+        already_scheduled: false,
+        operation_status: 'completed',
+      });
+      render(<Harness />);
+      await act(async () => screen.getByRole('button', { name: 'capture' }).click());
+      expect(useWordStore.getState()[state].has('ephemeral')).toBe(true);
+      expect(client.getQueryState(['words', {}])?.isInvalidated).toBe(true);
+    }
+  );
+
+  it('discards yesterday’s paused plan on resume', async () => {
+    vi.mocked(resumeLearningSession)
+      .mockResolvedValueOnce(session({ status: 'paused', learning_day: '2001-01-01' }))
+      .mockResolvedValue(null);
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('paused'));
+    await act(async () => screen.getByRole('button', { name: 'resume' }).click());
+    expect(recordSessionItemEvent).not.toHaveBeenCalled();
+    expect(screen.getByTestId('status').textContent).toBe('none');
   });
 
   it('resumes, starts, captures, submits FSRS reviews, and records skips through learning IPC', async () => {
@@ -354,6 +435,9 @@ describe('useDailyLearning', () => {
 
     await act(async () => screen.getByRole('button', { name: 'start' }).click());
 
+    expect(resumeLearningSession).toHaveBeenCalledWith(
+      expect.objectContaining({ learning_day: learningDay(now, 'Pacific/Honolulu') })
+    );
     expect(startLearningSession).toHaveBeenCalledWith(
       expect.objectContaining({
         timezone: 'Pacific/Honolulu',

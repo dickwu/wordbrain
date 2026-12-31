@@ -424,12 +424,28 @@ describe('ReviewSession daily learning mode', () => {
     );
   });
 
+  it('records assisted Again without scheduling or showing intervals', () => {
+    const onSubmitDailyAttempt = vi.fn();
+    renderDaily({ onSubmitDailyAttempt });
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }));
+    fireEvent.click(screen.getByRole('button', { name: /Again/ }));
+    expect(onSubmitDailyAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({
+        outcome: 'again',
+        rating: null,
+        assisted: true,
+        revealed_before_answer: true,
+      })
+    );
+    expect(screen.queryByText('4 d')).toBeNull();
+  });
+
   it('submits assisted reveal as practice evidence without a success rating', async () => {
     const onSubmitDailyAttempt = vi.fn();
     renderDaily({ onSubmitDailyAttempt });
 
     fireEvent.click(screen.getByRole('button', { name: 'Show answer' }));
-    fireEvent.click(screen.getByRole('button', { name: /Good 4 d/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Good/ }));
 
     await waitFor(() =>
       expect(onSubmitDailyAttempt).toHaveBeenCalledWith(
