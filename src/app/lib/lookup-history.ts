@@ -3,7 +3,8 @@ import { recoveryStorageKey } from './recovery-storage';
 import { isTauri } from '@/app/lib/ipc';
 
 const WORD_RE = /^[A-Za-z][A-Za-z'’-]*$/;
-const historyKey = () => recoveryStorageKey('wordbrain.dictionary.lookupHistory.v1');
+const storageKey = 'wordbrain.dictionary.lookupHistory.v1';
+const historyKey = () => (isTauri() ? recoveryStorageKey(storageKey) : storageKey);
 let historyVersion = 0;
 const LOOKUP_HISTORY_LIMIT = 20;
 const LOOKUP_HISTORY_EVENT = 'wordbrain:lookup-history-changed';
@@ -52,8 +53,14 @@ export function loadLookupHistory(): string[] {
   }
 }
 
-export async function loadLookupHistoryPersisted(): Promise<string[]> {
-  if (!isTauri()) return loadLookupHistory();
+export interface LookupHistoryItem {
+  lemma: string;
+  lastLookedUpAt: number | null;
+}
+
+export async function loadLookupHistoryPersisted(): Promise<LookupHistoryItem[]> {
+  const cached = () => loadLookupHistory().map((lemma) => ({ lemma, lastLookedUpAt: null }));
+  if (!isTauri()) return cached();
   const version = ++historyVersion;
   const key = historyKey();
   try {
@@ -63,12 +70,12 @@ export async function loadLookupHistoryPersisted(): Promise<string[]> {
     if (version === historyVersion && key === historyKey()) {
       const history = rows.map((row) => row.lemma);
       saveLookupHistory(history, { notify: false });
-      return history;
+      return rows;
     }
   } catch (err) {
     console.warn('[wordbrain] list_lookup_history failed', err);
   }
-  return loadLookupHistory();
+  return cached();
 }
 
 export function recordLookupHistory(rawQuery: string): string[] {

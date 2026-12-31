@@ -6,6 +6,7 @@ import { Icons } from '@/app/components/shell/Icons';
 import {
   clearLookupHistoryPersisted,
   loadLookupHistoryPersisted,
+  type LookupHistoryItem,
   removeLookupHistoryWordPersisted,
   subscribeLookupHistory,
 } from '@/app/lib/lookup-history';
@@ -14,37 +15,52 @@ interface SearchHistoryViewProps {
   onSearch: (word: string) => void;
 }
 
-/**
- * Dictionary lookup log — grouped (Today / Yesterday / Earlier) with the
- * editorial rule + serif word and a `mono` time hint per row. The actual
- * history is just an ordered array of recent strings (no timestamps), so we
- * bucket arbitrarily but consistently: first 5 → Today, next 2 → Yesterday,
- * remainder → Earlier. Mirrors the design's intent without inventing fake
- * timestamps.
- */
+function groupHistory(rows: LookupHistoryItem[]) {
+  const today = new Date();
+  const yesterday = new Date(today);
+  yesterday.setDate(today.getDate() - 1);
+  const groups: Record<string, LookupHistoryItem[]> = {
+    Today: [],
+    Yesterday: [],
+    Earlier: [],
+    Recent: [],
+  };
+  for (const row of rows) {
+    const date = row.lastLookedUpAt ? new Date(row.lastLookedUpAt) : null;
+    if (!date || !Number.isFinite(date.getTime())) groups.Recent.push(row);
+    else if (date.toDateString() === today.toDateString()) groups.Today.push(row);
+    else if (date.toDateString() === yesterday.toDateString()) groups.Yesterday.push(row);
+    else groups.Earlier.push(row);
+  }
+  return Object.entries(groups).map(([day, items]) => ({ day, items }));
+}
+
 export function SearchHistoryView({ onSearch }: SearchHistoryViewProps) {
   const { message } = App.useApp();
-  const [history, setHistory] = useState<string[]>([]);
+  const [history, setHistory] = useState<LookupHistoryItem[]>([]);
   const [filter, setFilter] = useState('');
 
-  const refresh = () => {
-    void loadLookupHistoryPersisted().then(setHistory);
-  };
-
   useEffect(() => {
+    let revision = 0;
+    const refresh = () => {
+      const current = ++revision;
+      void loadLookupHistoryPersisted().then((rows) => {
+        if (current === revision) setHistory(rows);
+      });
+    };
     refresh();
-    return subscribeLookupHistory(refresh);
+    const unsubscribe = subscribeLookupHistory(refresh);
+    return () => {
+      revision++;
+      unsubscribe();
+    };
   }, []);
 
   const filtered = filter.trim()
-    ? history.filter((w) => w.toLowerCase().includes(filter.toLowerCase().trim()))
+    ? history.filter(({ lemma }) => lemma.toLowerCase().includes(filter.toLowerCase().trim()))
     : history;
 
-  const groups: ReadonlyArray<{ day: string; items: string[] }> = [
-    { day: 'Today', items: filtered.slice(0, 5) },
-    { day: 'Yesterday', items: filtered.slice(5, 7) },
-    { day: 'Earlier', items: filtered.slice(7) },
-  ];
+  const groups = groupHistory(filtered);
 
   return (
     <div className="page" style={{ maxWidth: 880 }}>
@@ -73,9 +89,9 @@ export function SearchHistoryView({ onSearch }: SearchHistoryViewProps) {
       ) : filtered.length === 0 ? (
         <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="Nothing matches that filter." />
       ) : (
-        groups.map((group, gi) =>
+        groups.map((group) =>
           group.items.length === 0 ? null : (
-            <div key={gi} className="srch-group">
+            <div key={group.day} className="srch-group">
               <div className="srch-day">
                 <span className="page-eyebrow" style={{ margin: 0 }}>
                   {group.day}
@@ -83,9 +99,9 @@ export function SearchHistoryView({ onSearch }: SearchHistoryViewProps) {
                 <span className="srch-rule" />
                 <span className="small dim mono">{group.items.length}</span>
               </div>
-              {group.items.map((word, i) => (
+              {group.items.map(({ lemma: word, lastLookedUpAt }) => (
                 <div
-                  key={`${word}-${i}`}
+                  key={word}
                   className="srch-row"
                   role="button"
                   tabIndex={0}
@@ -94,7 +110,16 @@ export function SearchHistoryView({ onSearch }: SearchHistoryViewProps) {
                     if (e.key === 'Enter' || e.key === ' ') onSearch(word);
                   }}
                 >
-                  <div className="srch-time mono small dim">recent</div>
+                  <div className="srch-time mono small dim">
+                    {group.day === 'Recent' || !lastLookedUpAt
+                      ? 'recent'
+                      : group.day === 'Earlier'
+                        ? new Date(lastLookedUpAt).toLocaleDateString()
+                        : new Date(lastLookedUpAt).toLocaleTimeString(undefined, {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                  </div>
                   <div>
                     <span className="serif srch-word">{word}</span>
                   </div>
