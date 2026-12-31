@@ -2,8 +2,13 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { Modal, Slider, Typography, Space, Tag, Button, App as AntApp } from 'antd';
-import { hydrateFromDb } from '@/app/stores/wordStore';
-import { frequencyPreview, getSetting, seedKnownFromFrequency, isTauri } from '@/app/lib/ipc';
+import {
+  frequencyPreview,
+  getSetting,
+  setSetting,
+  seedKnownFromFrequency,
+  isTauri,
+} from '@/app/lib/ipc';
 
 const { Title, Paragraph, Text } = Typography;
 
@@ -18,6 +23,7 @@ const CUTOFF_PRESETS: Array<{ cutoff: number; unknownPct: number; label: string 
   { cutoff: 20000, unknownPct: 0.5, label: 'Near-native' },
 ];
 
+const SKIPPED = 'onboarding.frequency_skipped';
 const MIN = 200;
 const MAX = 30000;
 
@@ -58,6 +64,18 @@ export function FirstLaunchWizard({ open, onFinish }: Props) {
 
   const unknownPct = useMemo(() => estimateUnknownPct(cutoff), [cutoff]);
 
+  const skipPermanently = async () => {
+    setBusy(true);
+    try {
+      await setSetting(SKIPPED, true);
+      onFinish();
+    } catch (err) {
+      message.error(`Could not save preference: ${err}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleConfirm = async () => {
     if (!isTauri()) {
       message.warning('Tauri host not detected; skipping DB seed.');
@@ -67,7 +85,6 @@ export function FirstLaunchWizard({ open, onFinish }: Props) {
     setBusy(true);
     try {
       const inserted = await seedKnownFromFrequency(cutoff);
-      await hydrateFromDb();
       message.success(
         `Seeded ${inserted.toLocaleString()} known words. Typical news articles should show ≈${unknownPct}% unknown.`
       );
@@ -134,7 +151,10 @@ export function FirstLaunchWizard({ open, onFinish }: Props) {
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
           <Button onClick={onFinish} disabled={busy}>
-            Skip
+            Later
+          </Button>
+          <Button onClick={skipPermanently} disabled={busy}>
+            Skip permanently
           </Button>
           <Button type="primary" loading={busy} onClick={handleConfirm}>
             Seed {cutoff.toLocaleString()} words
@@ -150,7 +170,7 @@ export async function needsFirstLaunchWizard(): Promise<boolean> {
   if (!isTauri()) return false;
   try {
     const raw = await getSetting('freq_seed_cutoff');
-    return raw === null;
+    return raw === null && (await getSetting(SKIPPED)) !== 'true';
   } catch {
     return false;
   }
