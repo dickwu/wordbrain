@@ -51,12 +51,12 @@ afterEach(() => {
   vi.resetModules();
 });
 
-async function renderStory() {
+async function renderStory(onLibraryChange?: () => void) {
   const { StoryView } = await import('../StoryView');
   return render(
     <ConfigProvider>
       <AntApp>
-        <StoryView />
+        <StoryView onLibraryChange={onLibraryChange} />
       </AntApp>
     </ConfigProvider>
   );
@@ -132,7 +132,8 @@ describe('StoryView', () => {
       throw new Error(`unexpected cmd ${cmd}`);
     });
 
-    await renderStory();
+    const onLibraryChange = vi.fn();
+    await renderStory(onLibraryChange);
     fireEvent.click(await screen.findByText(/Generate story/i));
 
     await waitFor(() => {
@@ -148,12 +149,14 @@ describe('StoryView', () => {
     const inputs = screen.getAllByLabelText(/Blank .* answer/i);
     expect(inputs.length).toBe(2);
 
+    onLibraryChange.mockClear();
     fireEvent.change(inputs[0]!, { target: { value: 'alpha' } });
     fireEvent.click(screen.getAllByText('Check')[0]!);
 
     await waitFor(() => {
       const calls = invokeMock.mock.calls.filter((c) => c[0] === 'submit_story_answer');
       expect(calls.length).toBe(1);
+      expect(onLibraryChange).toHaveBeenCalledTimes(1);
       expect(calls[0]![1]).toMatchObject({
         input: {
           material_id: 42,

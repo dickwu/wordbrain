@@ -229,12 +229,12 @@ async fn compose_story(word_ids: &[i64]) -> Result<ComposedStory, String> {
     }
 
     // 1. Resolve lemmas in input order so the AI sees them in the order the
-    //    UI passed them. Missing rows are dropped.
+    //    UI passed them. Never silently omit a selected word.
     let resolved = db::story::lookup_words(&word_ids)
         .await
         .map_err(|e| format!("lookup_words: {e}"))?;
-    if resolved.is_empty() {
-        return Err("no matching words for the supplied ids".to_string());
+    if resolved.len() != word_ids.len() {
+        return Err("one or more selected words no longer exist".to_string());
     }
     let lemmas: Vec<&str> = resolved.iter().map(|(_, l)| l.as_str()).collect();
 
@@ -264,36 +264,8 @@ async fn compose_story(word_ids: &[i64]) -> Result<ComposedStory, String> {
         ));
     }
 
-    // 3b. Re-index blanks in the *document* order of `____` occurrences so the
-    //     rendered placeholder N matches the N-th item in `blanks`. The AI's
-    //     own `index` field is advisory; we trust the textual order.
-    let mut blanks: Vec<ClozeBlank> = Vec::with_capacity(resp.blanks.len());
-    let mut covered_word_ids: Vec<i64> = Vec::with_capacity(resp.blanks.len());
-    for (i, b) in resp.blanks.iter().enumerate() {
-        // Find the word_id for `target_word` (case-insensitive), defaulting
-        // to the i-th supplied id when the AI's spelling drifted.
-        let lemma_lower = b.target_word.to_ascii_lowercase();
-        let target_word_id = resolved
-            .iter()
-            .find(|(_, l)| l.eq_ignore_ascii_case(&lemma_lower))
-            .map(|(id, _)| *id)
-            .or_else(|| word_ids.get(i).copied())
-            .ok_or_else(|| format!("blank {i}: cannot resolve target word"))?;
-
-        if b.options.len() != 4 {
-            return Err(format!("blank {i}: must have exactly 4 options"));
-        }
-        if b.correct_index < 0 || b.correct_index > 3 {
-            return Err(format!("blank {i}: correct_index out of range"));
-        }
-        covered_word_ids.push(target_word_id);
-        blanks.push(ClozeBlank {
-            index: i as i64,
-            target_word_id,
-            options: b.options.clone(),
-            correct_index: b.correct_index,
-        });
-    }
+    let blanks = validate_blanks(&resolved, &resp.blanks)?;
+    let covered_word_ids = blanks.iter().map(|blank| blank.target_word_id).collect();
 
     // 4. Build the placeholder-bearing renderable + a minimal Tiptap doc.
     let placeholder_text = placeholderize(&resp.story_text);
@@ -338,6 +310,49 @@ async fn compose_story(word_ids: &[i64]) -> Result<ComposedStory, String> {
         unique_tokens,
         blanks,
     })
+}
+
+// Resolve by lemma, never by position. The blank array is in document order.
+fn validate_blanks(
+    resolved: &[(i64, String)],
+    generated: &[AiStoryBlank],
+) -> Result<Vec<ClozeBlank>, String> {
+    if generated.len() != resolved.len() {
+        return Err("story must contain exactly one blank per selected word".into());
+    }
+    let mut blanks: Vec<ClozeBlank> = Vec::with_capacity(generated.len());
+    for (i, b) in generated.iter().enumerate() {
+        let target_word_id = resolved
+            .iter()
+            .find(|(_, lemma)| lemma.eq_ignore_ascii_case(&b.target_word))
+            .map(|(id, _)| *id)
+            .ok_or_else(|| format!("blank {i}: target word was not selected"))?;
+        if blanks
+            .iter()
+            .any(|blank| blank.target_word_id == target_word_id)
+        {
+            return Err(format!("blank {i}: duplicate target word"));
+        }
+        if b.options.len() != 4 {
+            return Err(format!("blank {i}: must have exactly 4 options"));
+        }
+        if b.correct_index < 0 || b.correct_index > 3 {
+            return Err(format!("blank {i}: correct_index out of range"));
+        }
+        if !b.options[b.correct_index as usize].eq_ignore_ascii_case(&b.target_word) {
+            return Err(format!(
+                "blank {i}: correct option does not match target word"
+            ));
+        }
+        blanks.push(ClozeBlank {
+            index: i as i64,
+            target_word_id,
+            options: b.options.clone(),
+            correct_index: b.correct_index,
+        });
+    }
+
+    Ok(blanks)
 }
 
 #[derive(Debug, Deserialize)]
@@ -486,6 +501,25 @@ fn fingerprint_parts(parts: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_selected_word_must_match_one_correct_answer_in_any_order() {
+        let words = vec![(1, "alpha".to_string()), (2, "beta".to_string())];
+        let blank = |word: &str, answer: &str| AiStoryBlank {
+            index: 0,
+            target_word: word.into(),
+            options: vec![answer.into(), "rain".into(), "moon".into(), "snow".into()],
+            correct_index: 0,
+        };
+        let check = |blanks: Vec<AiStoryBlank>| validate_blanks(&words, &blanks);
+        assert!(check(vec![blank("alpha", "alpha")]).is_err());
+        assert!(check(vec![blank("alpha", "alpha"), blank("alpha", "alpha")]).is_err());
+        assert!(check(vec![blank("gamma", "gamma"), blank("beta", "beta")]).is_err());
+        assert!(check(vec![blank("alpha", "beta"), blank("beta", "beta")]).is_err());
+        let mapped = check(vec![blank("BETA", "beta"), blank("alpha", "alpha")]).unwrap();
+        assert_eq!(mapped[0].target_word_id, 2);
+        assert_eq!(mapped[1].target_word_id, 1);
+    }
 
     #[test]
     fn placeholderize_replaces_runs_of_four_underscores() {

@@ -436,6 +436,13 @@ pub async fn record_story_answer_on_conn(
         )
         .await?;
 
+        // A saved answer is the first durable evidence of reading in Story Review.
+        conn.execute(
+            "UPDATE materials SET read_at = ?1 WHERE id = ?2 AND source_kind = 'ai_story' AND read_at IS NULL",
+            turso::params![now, input.material_id],
+        )
+        .await?;
+
         let out = StoryAnswerOutcome {
             operation_id: input.operation_id.to_string(),
             attempt_id: input.attempt_id.to_string(),
@@ -540,7 +547,7 @@ pub async fn replace_story_on_conn(
             "UPDATE materials \
                 SET title = ?1, tiptap_json = ?2, raw_text = ?3, \
                     total_tokens = ?4, unique_tokens = ?5, \
-                    unknown_count_at_import = 0, mcq_payload = ?6, created_at = ?7 \
+                    unknown_count_at_import = 0, mcq_payload = ?6, created_at = ?7, read_at = NULL \
               WHERE id = ?8",
             turso::params![
                 input.title,
@@ -1406,6 +1413,12 @@ mod tests {
         };
         let inserted = insert_story_on_conn(&conn, &first).await.unwrap();
 
+        conn.execute(
+            "UPDATE materials SET read_at = 1 WHERE id = ?1",
+            turso::params![inserted.material_id],
+        )
+        .await
+        .unwrap();
         let next_blanks = vec![ClozeBlank {
             index: 0,
             target_word_id: bravo,
@@ -1450,6 +1463,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(replaced.material_id, inserted.material_id);
+        assert!(list_story_history_on_conn(&conn).await.unwrap()[0]
+            .read_at
+            .is_none());
         assert_eq!(loaded.story_text, "Next {{1}}.");
         assert_eq!(loaded.blanks[0].target_word_id, bravo);
         assert_eq!(word_ids, vec![bravo]);
@@ -1604,7 +1620,13 @@ mod tests {
             duration_ms: Some(1_500),
         };
 
+        assert!(list_story_history_on_conn(&conn).await.unwrap()[0]
+            .read_at
+            .is_none());
         let first = record_story_answer_on_conn(&conn, &input).await.unwrap();
+        assert!(list_story_history_on_conn(&conn).await.unwrap()[0]
+            .read_at
+            .is_some());
         let replay = record_story_answer_on_conn(&conn, &input).await.unwrap();
 
         assert_eq!(first.new_usage_count, 1);

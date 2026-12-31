@@ -72,6 +72,7 @@ interface StoryLookup {
 }
 
 interface StoryViewProps {
+  onLibraryChange?: () => void;
   onDrillLemma?: (lemma: string) => void;
   /** Deep-link: load this saved story on mount (e.g. from a word profile). */
   openStoryId?: number | null;
@@ -89,7 +90,12 @@ interface StoryViewProps {
  * The story is persisted server-side as a `materials` row with
  * `source_kind='ai_story'` so it re-appears in the Library.
  */
-export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: StoryViewProps = {}) {
+export function StoryView({
+  onLibraryChange,
+  onDrillLemma,
+  openStoryId,
+  onOpenStoryConsumed,
+}: StoryViewProps = {}) {
   const { message } = AntApp.useApp();
   const { token } = theme.useToken();
   const known = useWordStore((s) => s.known);
@@ -170,6 +176,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
       const result = await generateStory(wordIds, operationId);
       clearStoryGenerationOperation(wordIds);
       applyStory(result);
+      onLibraryChange?.();
       await refreshHistory();
     } catch (err) {
       message.error(`generate_story failed: ${err}`);
@@ -177,7 +184,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
     } finally {
       setGeneratingNew(false);
     }
-  }, [seed, selectedWordIds, message, story, applyStory, refreshHistory]);
+  }, [seed, selectedWordIds, message, story, applyStory, refreshHistory, onLibraryChange]);
 
   const onToggleWord = useCallback((wordId: number) => {
     setSelectedWordIds((prev) => {
@@ -232,6 +239,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
           message.warning('That story is already gone.');
         } else {
           removeStoryReviewState(materialId);
+          onLibraryChange?.();
           message.success('Story deleted.');
         }
         const rows = await refreshHistory();
@@ -249,7 +257,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
         setDeletingStoryId(null);
       }
     },
-    [message, refreshHistory, story]
+    [message, refreshHistory, story, onLibraryChange]
   );
 
   const onRegenerate = useCallback(async () => {
@@ -259,6 +267,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
       const result = await regenerateStory(story.material_id);
       removeStoryReviewState(result.material_id);
       applyStory(result);
+      onLibraryChange?.();
       await refreshHistory();
       message.success('Story regenerated and overwritten.');
     } catch (err) {
@@ -266,7 +275,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
     } finally {
       setRegenerating(false);
     }
-  }, [story, applyStory, refreshHistory, message]);
+  }, [story, applyStory, refreshHistory, message, onLibraryChange]);
 
   const onFreeTextChange = useCallback(
     (blankIdx: number, picked: string) => {
@@ -358,6 +367,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
           explanation: null,
           duration_ms: null,
         });
+        onLibraryChange?.();
 
         setBlanks((prev) => {
           if (prev[blankIdx]?.attemptId !== state.attemptId) return prev;
@@ -432,7 +442,7 @@ export function StoryView({ onDrillLemma, openStoryId, onOpenStoryConsumed }: St
         });
       }
     },
-    [story, blanks, known, message]
+    [story, blanks, known, message, onLibraryChange]
   );
 
   const storySegments = useMemo(() => {
