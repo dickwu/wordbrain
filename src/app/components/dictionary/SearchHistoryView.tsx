@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Empty } from 'antd';
+import { App, Empty } from 'antd';
 import { Icons } from '@/app/components/shell/Icons';
 import {
   clearLookupHistoryPersisted,
@@ -23,6 +23,7 @@ interface SearchHistoryViewProps {
  * timestamps.
  */
 export function SearchHistoryView({ onSearch }: SearchHistoryViewProps) {
+  const { message } = App.useApp();
   const [history, setHistory] = useState<string[]>([]);
   const [filter, setFilter] = useState('');
 
@@ -103,7 +104,9 @@ export function SearchHistoryView({ onSearch }: SearchHistoryViewProps) {
                     aria-label={`Remove ${word}`}
                     onClick={(e) => {
                       e.stopPropagation();
-                      void removeLookupHistoryWordPersisted(word).then(setHistory);
+                      void removeLookupHistoryWordPersisted(word).catch((error) =>
+                        message.error(`Remove failed: ${error}`)
+                      );
                     }}
                     style={{ padding: 4 }}
                   >
@@ -123,7 +126,9 @@ export function SearchHistoryView({ onSearch }: SearchHistoryViewProps) {
             type="button"
             className="btn ghost sm"
             onClick={() => {
-              void clearLookupHistoryPersisted().then(() => setHistory([]));
+              void clearLookupHistoryPersisted().catch((error) =>
+                message.error(`Clear history failed: ${error}`)
+              );
             }}
             style={{ color: 'var(--outside-line)' }}
           >

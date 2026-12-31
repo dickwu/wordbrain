@@ -1,8 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
+import { recoveryStorageKey } from './recovery-storage';
 import { isTauri } from '@/app/lib/ipc';
 
 const WORD_RE = /^[A-Za-z][A-Za-z'’-]*$/;
-const LOOKUP_HISTORY_STORAGE_KEY = 'wordbrain.dictionary.lookupHistory.v1';
+const historyKey = () => recoveryStorageKey('wordbrain.dictionary.lookupHistory.v1');
+let historyVersion = 0;
 const LOOKUP_HISTORY_LIMIT = 20;
 const LOOKUP_HISTORY_EVENT = 'wordbrain:lookup-history-changed';
 
@@ -42,7 +44,7 @@ export function loadLookupHistory(): string[] {
   const storage = getLookupHistoryStorage();
   if (!storage) return [];
   try {
-    const raw = storage.getItem(LOOKUP_HISTORY_STORAGE_KEY);
+    const raw = storage.getItem(historyKey());
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed) ? sanitizeLookupHistory(parsed) : [];
   } catch {
@@ -52,11 +54,13 @@ export function loadLookupHistory(): string[] {
 
 export async function loadLookupHistoryPersisted(): Promise<string[]> {
   if (!isTauri()) return loadLookupHistory();
+  const version = ++historyVersion;
+  const key = historyKey();
   try {
     const rows = await invoke<LookupHistoryEntry[]>('list_lookup_history', {
       limit: LOOKUP_HISTORY_LIMIT,
     });
-    if (rows.length > 0) {
+    if (version === historyVersion && key === historyKey()) {
       const history = rows.map((row) => row.lemma);
       saveLookupHistory(history, { notify: false });
       return history;
@@ -74,16 +78,18 @@ export function recordLookupHistory(rawQuery: string): string[] {
 }
 
 export async function recordLookupHistoryPersisted(rawQuery: string): Promise<string[]> {
-  const next = recordLookupHistory(rawQuery);
   const query = normalizeLookupQuery(rawQuery);
-  if (!query || !isTauri()) return next;
-  try {
-    await invoke<void>('record_lookup_history', { lemma: query });
-    dispatchLookupHistoryChanged();
-  } catch (err) {
-    console.warn('[wordbrain] record_lookup_history failed', err);
+  if (!query) return loadLookupHistory();
+  const key = historyKey();
+  if (isTauri()) {
+    try {
+      await invoke<void>('record_lookup_history', { lemma: query });
+    } catch (err) {
+      console.warn('[wordbrain] record_lookup_history failed', err);
+      return loadLookupHistory();
+    }
   }
-  return next;
+  return key === historyKey() ? recordLookupHistory(query) : loadLookupHistory();
 }
 
 export function removeLookupHistoryWord(word: string): string[] {
@@ -94,16 +100,11 @@ export function removeLookupHistoryWord(word: string): string[] {
 }
 
 export async function removeLookupHistoryWordPersisted(word: string): Promise<string[]> {
-  const next = removeLookupHistoryWord(word);
   const normalized = normalizeLookupQuery(word);
-  if (!normalized || !isTauri()) return next;
-  try {
-    await invoke<void>('remove_lookup_history_word', { lemma: normalized });
-    dispatchLookupHistoryChanged();
-  } catch (err) {
-    console.warn('[wordbrain] remove_lookup_history_word failed', err);
-  }
-  return next;
+  if (!normalized) return loadLookupHistory();
+  const key = historyKey();
+  if (isTauri()) await invoke<void>('remove_lookup_history_word', { lemma: normalized });
+  return key === historyKey() ? removeLookupHistoryWord(normalized) : loadLookupHistory();
 }
 
 export function clearLookupHistory(): void {
@@ -111,14 +112,9 @@ export function clearLookupHistory(): void {
 }
 
 export async function clearLookupHistoryPersisted(): Promise<void> {
-  clearLookupHistory();
-  if (!isTauri()) return;
-  try {
-    await invoke<void>('clear_lookup_history');
-    dispatchLookupHistoryChanged();
-  } catch (err) {
-    console.warn('[wordbrain] clear_lookup_history failed', err);
-  }
+  const key = historyKey();
+  if (isTauri()) await invoke<void>('clear_lookup_history');
+  if (key === historyKey()) clearLookupHistory();
 }
 
 export function subscribeLookupHistory(callback: () => void): () => void {
@@ -142,18 +138,17 @@ function sanitizeLookupHistory(items: unknown[], limit = LOOKUP_HISTORY_LIMIT): 
 }
 
 function saveLookupHistory(history: string[], opts: { notify?: boolean } = {}) {
-  const storage = getLookupHistoryStorage();
-  if (!storage) return;
   try {
-    storage.setItem(
-      LOOKUP_HISTORY_STORAGE_KEY,
-      JSON.stringify(sanitizeLookupHistory(history).slice(0, LOOKUP_HISTORY_LIMIT))
+    getLookupHistoryStorage()?.setItem(
+      historyKey(),
+      JSON.stringify(sanitizeLookupHistory(history))
     );
-    if (opts.notify !== false) {
-      dispatchLookupHistoryChanged();
-    }
   } catch {
-    // Storage can be disabled in hardened webviews; lookup itself should still work.
+    // Storage can be disabled in hardened webviews; still notify database readers.
+  }
+  if (opts.notify !== false) {
+    historyVersion++;
+    dispatchLookupHistoryChanged();
   }
 }
 
