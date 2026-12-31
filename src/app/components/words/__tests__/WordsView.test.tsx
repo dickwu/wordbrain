@@ -39,6 +39,27 @@ describe('WordsView filters', () => {
     expect(screen.queryByText('Unmark Selected')).toBeNull();
   });
 
+  it('uses the persisted source for frequency-seeded words', async () => {
+    await screen.findByText('alpha');
+    fireEvent.mouseDown(screen.getAllByRole('combobox')[0]);
+    fireEvent.click(
+      await screen.findByText('seed_freq', { selector: '.ant-select-item-option-content' })
+    );
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith('list_words', {
+        filter: expect.objectContaining({ sources: ['seed_freq'] }),
+      })
+    );
+  });
+
+  it('reports only the number of matches for the applied prefix', async () => {
+    await screen.findByText('alpha');
+    fireEvent.change(screen.getByPlaceholderText('Search by prefix'), { target: { value: 'al' } });
+    expect(screen.queryByText('1 match')).toBeNull();
+    await screen.findByText('1 match');
+    expect(screen.queryByText('1 of 1')).toBeNull();
+  });
+
   it('checks global known words and confirms converting a visible learning word', async () => {
     await screen.findByText('alpha');
     const input = screen.getByPlaceholderText('Add a word');

@@ -218,8 +218,11 @@ export function WordsView({ onSwitchToReader, onDrillLemma }: WordsViewProps) {
         onAdd={onAdd}
         selectionCount={selection.size}
         onBulkUnmark={requestBulkUnmark}
-        totalCount={rows.length}
-        filteredCount={rows.length}
+        filteredCount={
+          filter.searchPrefix && searchPrefix === debouncedSearch && !isFetching && !error
+            ? rows.length
+            : null
+        }
         onFocusSearch={(el) => {
           searchInputRef.current = el;
         }}

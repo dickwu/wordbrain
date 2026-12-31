@@ -8,7 +8,7 @@ vi.mock('@/app/lib/dict', () => ({
 }));
 
 vi.mock('@/app/lib/ipc', () => ({
-  isTauri: () => true,
+  isTauri: vi.fn(() => true),
   addToSrs: vi.fn(),
   isInSrs: vi.fn(),
   countDueSrs: vi.fn(async () => 0),
@@ -20,7 +20,7 @@ vi.mock('@/app/lib/ipc', () => ({
 }));
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { isInSrs, markKnownIpc } from '@/app/lib/ipc';
+import { isInSrs, markKnownIpc, isTauri } from '@/app/lib/ipc';
 import { lookupRemoteDictionary, listRemoteDictionaries } from '@/app/lib/dict';
 import { buildDictionaryFrameSrcDoc, WordLookupModal } from '../WordLookupModal';
 
@@ -42,11 +42,23 @@ function renderModal(initialQuery = 'automatic', extraProps = {}) {
 
 describe('WordLookupModal SRS controls', () => {
   beforeEach(() => {
+    vi.mocked(isTauri).mockReturnValue(true);
     vi.mocked(isInSrs).mockReset();
   });
 
   afterEach(() => {
     cleanup();
+  });
+
+  it('disables learning writes in browser preview even with a capture callback', async () => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    const onAddToLearning = vi.fn();
+    renderModal('alpha', { onAddToLearning });
+    const add = await screen.findByRole('button', { name: /add to learning/i });
+    expect(add.hasAttribute('disabled')).toBe(true);
+    fireEvent.click(add);
+    expect(onAddToLearning).not.toHaveBeenCalled();
+    expect(screen.getByText(/saving words requires the desktop app/i)).toBeDefined();
   });
 
   it('keeps the modal open if marking known fails', async () => {

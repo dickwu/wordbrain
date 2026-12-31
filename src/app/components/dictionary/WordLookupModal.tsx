@@ -302,7 +302,7 @@ export function WordLookupModal({
   };
 
   const markWord = async (asName: boolean) => {
-    if (!actionLemma || marking) return;
+    if (!isTauri() || !actionLemma || marking) return;
     setMarking(true);
     try {
       if (asName) {
@@ -323,7 +323,7 @@ export function WordLookupModal({
   };
 
   const handleAddToSrs = async () => {
-    if (!actionLemma) return;
+    if (!isTauri() || !actionLemma) return;
     setAddingToSrs(true);
     try {
       if (addToLearning) {
@@ -360,8 +360,6 @@ export function WordLookupModal({
           setLearningNotice(notice);
         }
         setSrsStatus({ lemma: actionLemma, inSrs: true });
-      } else if (!isTauri()) {
-        message.info(`[dev] would schedule "${actionLemma}" for SRS`);
       } else {
         const out = await addToSrs(actionLemma);
         if (out.already_scheduled) {
@@ -428,7 +426,7 @@ export function WordLookupModal({
           <Alert
             type="info"
             showIcon
-            message="Dictionary lookup is running in browser preview; the Dictionary API requires the Tauri shell."
+            title="Browser preview. Saving words requires the desktop app, as does dictionary lookup."
           />
         )}
 
@@ -481,7 +479,7 @@ export function WordLookupModal({
           <Button
             type="primary"
             icon={<CheckOutlined />}
-            disabled={!actionLemma || marking || addingToSrs}
+            disabled={!isTauri() || !actionLemma || marking || addingToSrs}
             onClick={() => void markWord(false)}
           >
             Mark known
@@ -489,7 +487,7 @@ export function WordLookupModal({
           {canIgnoreName && (
             <Button
               icon={<UserOutlined />}
-              disabled={marking || addingToSrs}
+              disabled={!isTauri() || marking || addingToSrs}
               onClick={() => void markWord(true)}
             >
               Ignore name
@@ -499,7 +497,7 @@ export function WordLookupModal({
             <Button
               icon={<PlusOutlined />}
               loading={addingToSrs}
-              disabled={!actionLemma || marking}
+              disabled={!isTauri() || !actionLemma || marking}
               onClick={handleAddToSrs}
             >
               {addToLearning ? 'Add to Learning' : 'Add to SRS'}
@@ -512,7 +510,7 @@ export function WordLookupModal({
           )}
         </Space>
 
-        {showAddToSrs && addToLearning && (
+        {isTauri() && showAddToSrs && addToLearning && (
           <div
             style={{
               display: 'grid',

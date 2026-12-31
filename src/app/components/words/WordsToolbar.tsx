@@ -17,8 +17,7 @@ interface WordsToolbarProps {
   onAdd: (lemma: string) => Promise<void> | void;
   selectionCount: number;
   onBulkUnmark: () => void;
-  totalCount: number;
-  filteredCount: number;
+  filteredCount: number | null;
   onFocusSearch?: (ref: HTMLInputElement | null) => void;
 }
 
@@ -30,7 +29,7 @@ const STATE_OPTIONS = [
 ];
 
 const SOURCE_OPTIONS = [
-  { value: 'frequency_seed', label: 'frequency_seed' },
+  { value: 'seed_freq', label: 'seed_freq' },
   { value: 'manual', label: 'manual' },
   { value: 'manual_list', label: 'manual_list' },
   { value: 'review_graduated', label: 'review_graduated' },
@@ -48,7 +47,6 @@ export function WordsToolbar({
   onAdd,
   selectionCount,
   onBulkUnmark,
-  totalCount,
   filteredCount,
   onFocusSearch,
 }: WordsToolbarProps) {
@@ -66,9 +64,9 @@ export function WordsToolbar({
             style={{ width: 240 }}
           />
         </Space.Compact>
-        {search.trim().length > 0 && (
+        {filteredCount !== null && (
           <Text type="secondary" style={{ fontSize: 12 }}>
-            {filteredCount.toLocaleString()} of {totalCount.toLocaleString()}
+            {filteredCount.toLocaleString()} {filteredCount === 1 ? 'match' : 'matches'}
           </Text>
         )}
         <Segmented
