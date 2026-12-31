@@ -40,6 +40,7 @@ pub struct LearningStats {
     pub known_by_source: Vec<SourceCount>,
     // SRS load.
     pub due_now: i64,
+    pub new_available_count: i64,
     pub scheduled_total: i64,
     // Activity strip, oldest → newest, exactly `days` entries.
     pub reviews_by_day: Vec<DayReviews>,
@@ -114,12 +115,7 @@ pub async fn learning_stats_on_conn(
     drop(rows);
 
     // 3. SRS load.
-    let due_now = scalar_i64(
-        conn,
-        "SELECT COUNT(*) FROM srs_schedule WHERE due <= ?1",
-        turso::params![now],
-    )
-    .await?;
+    let (due_now, new_available_count) = super::srs::due_counts_on_conn(conn, now).await?;
     let scheduled_total = scalar_i64(conn, "SELECT COUNT(*) FROM srs_schedule", ()).await?;
 
     // 4. Review activity strip. Bucket by local day: index = floor((t + tz) / day).
@@ -194,6 +190,7 @@ pub async fn learning_stats_on_conn(
         known_count,
         known_by_source,
         due_now,
+        new_available_count,
         scheduled_total,
         reviews_by_day,
         reviews_today,

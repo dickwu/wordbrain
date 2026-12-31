@@ -72,6 +72,7 @@ pub async fn resume_learning_session(
         &conn,
         input.session_id.as_deref(),
         &input.learning_day,
+        input.now_ms,
     )
     .await
     .map_err(|e| format!("resume_learning_session: {e}"))

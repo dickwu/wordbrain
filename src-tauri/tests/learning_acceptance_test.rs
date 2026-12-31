@@ -236,8 +236,71 @@ async fn q01_orders_learning_overdue_due_and_includes_known_due_cards() {
     );
     assert_eq!(
         session.due_total, 4,
-        "due totals must include all due records, not only budgeted rows"
+        "plan review totals include future learning steps"
     );
+}
+
+#[tokio::test]
+async fn global_due_and_plan_remaining_use_consistent_scopes() {
+    let (_dir, conn) = setup().await;
+    for id in 1..=8 {
+        let state = if id == 1 {
+            0
+        } else if id == 2 {
+            1
+        } else {
+            2
+        };
+        let due = if id == 2 { NOW + 60_000 } else { NOW };
+        seed_card(
+            &conn,
+            id,
+            &format!("word{id}"),
+            "learning",
+            "meaning_recall",
+            state,
+            1,
+            due,
+            None,
+        )
+        .await;
+    }
+    conn.execute("UPDATE srs_schedule SET enabled = 0 WHERE word_id = 3", ())
+        .await
+        .unwrap();
+    conn.execute("INSERT INTO known_names (name, source, created_at, updated_at) VALUES ('word4', 'test', 1, 1)", ()).await.unwrap();
+    let stats = wordbrain_lib::db::stats::learning_stats_on_conn(&conn, 7, 0, NOW)
+        .await
+        .unwrap();
+    assert_eq!(stats.due_now, 5);
+    assert_eq!(stats.new_available_count, 1);
+    assert_eq!(
+        wordbrain_lib::db::srs::count_due_on_conn(&conn, NOW)
+            .await
+            .unwrap(),
+        stats.due_now
+    );
+    let plan = start_learning_session_on_conn(&conn, &start_input("small-budget", 1, 5, false))
+        .await
+        .unwrap();
+    assert_eq!((plan.due_total, plan.due_remaining), (2, 2));
+    let first = first_item(&plan);
+    let next = record_session_item_event_on_conn(
+        &conn,
+        &SessionItemEventInput {
+            operation_id: "small-skip".into(),
+            input_fingerprint: "small-skip".into(),
+            session_id: plan.session_id,
+            item_id: first["item_id"].as_str().unwrap().into(),
+            event: "skip".into(),
+            occurred_at: NOW + 1,
+        },
+    )
+    .await
+    .unwrap()
+    .session
+    .unwrap();
+    assert_eq!((next.due_total, next.due_remaining), (2, 1));
 }
 
 #[tokio::test]

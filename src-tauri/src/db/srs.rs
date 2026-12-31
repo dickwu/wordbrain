@@ -299,7 +299,7 @@ pub async fn list_due_on_conn(conn: &Connection, now: i64) -> DbResult<Vec<DueCa
                     s.enabled, s.legacy_status \
                FROM srs_schedule s \
                JOIN words w ON w.id = s.word_id \
-              WHERE s.enabled = 1 AND s.due <= ?1 \
+              WHERE s.enabled = 1 AND s.due <= ?1 AND NOT EXISTS (SELECT 1 FROM known_names kn WHERE kn.name = w.lemma) \
               ORDER BY s.due ASC, s.word_id ASC, s.card_kind ASC",
             turso::params![now],
         )
@@ -338,19 +338,22 @@ pub async fn list_due(now: i64) -> DbResult<Vec<DueCard>> {
     list_due_on_conn(&conn, now).await
 }
 
+/// Library load includes all enabled directions, independent of a plan's
+/// budget. New cards are a subset, including those awaiting rebaseline.
+pub(super) async fn due_counts_on_conn(conn: &Connection, now: i64) -> DbResult<(i64, i64)> {
+    let mut rows = conn.query(
+        "SELECT COUNT(*), COUNT(CASE WHEN s.state = 0 OR s.legacy_status = 'needs_rebaseline' THEN 1 END)
+          FROM srs_schedule s JOIN words w ON w.id = s.word_id
+          WHERE s.enabled = 1 AND s.due <= ?1
+            AND NOT EXISTS (SELECT 1 FROM known_names kn WHERE kn.name = w.lemma)",
+        turso::params![now],
+    ).await?;
+    let row = rows.next().await?.ok_or("missing due card counts")?;
+    Ok((row.get(0)?, row.get(1)?))
+}
+
 pub async fn count_due_on_conn(conn: &Connection, now: i64) -> DbResult<i64> {
-    let mut rows = conn
-        .query(
-            "SELECT COUNT(*) FROM srs_schedule WHERE enabled = 1 AND due <= ?1",
-            turso::params![now],
-        )
-        .await?;
-    Ok(rows
-        .next()
-        .await?
-        .map(|row| row.get::<i64>(0))
-        .transpose()?
-        .unwrap_or(0))
+    Ok(due_counts_on_conn(conn, now).await?.0)
 }
 
 pub async fn count_due(now: i64) -> DbResult<i64> {

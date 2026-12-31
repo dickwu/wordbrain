@@ -286,80 +286,71 @@ pub async fn start_learning_session_on_conn(
     validate_start_session(input)?;
     ensure_learning_schema_on_conn(conn).await?;
     conn.execute("BEGIN IMMEDIATE;", ()).await?;
-    let tx =
-        async {
-            let operation_fingerprint = operation_fingerprint("start_session", input)?;
-            if let Some(response) = completed_operation_response_on_conn(
-                conn,
-                &input.operation_id,
-                &operation_fingerprint,
-            )
-            .await?
-            {
-                return Ok(serde_json::from_value(response)?);
-            }
-            begin_operation_on_conn(
-                conn,
-                &input.operation_id,
-                "create_session",
-                &operation_fingerprint,
-                input.now_ms,
-            )
-            .await?;
-
-            let session_id = input.operation_id.clone();
-            let session_minutes = input.session_minutes.unwrap_or(10);
-            let daily_new_limit = input.daily_new_limit.unwrap_or(5);
-            let form_recall_enabled = input.form_recall_enabled.unwrap_or(false);
-            let learning_day = input
-                .learning_day
-                .clone()
-                .unwrap_or_else(|| utc_learning_day(input.now_ms));
-            let (items, due_total) = build_due_plan_items_on_conn(
-                conn,
-                input.now_ms,
-                session_minutes,
-                daily_new_limit,
-                form_recall_enabled,
-                &session_id,
-                &input.timezone,
-                &learning_day,
-            )
-            .await?;
-            let (
-                selected_due_total,
-                selected_due_remaining,
-                budget_task_count,
-                completed_budget_count,
-            ) = session_counters(&items);
-            let due_total = due_total.max(selected_due_total);
-            let session = LearningSessionPlan {
-                session_id,
-                policy_version: POLICY_VERSION.into(),
-                timezone: input.timezone.clone(),
-                learning_day,
-                status: if has_unfinished_items(&items) {
-                    "active"
-                } else {
-                    "completed"
-                }
-                .into(),
-                created_at: input.now_ms,
-                updated_at: input.now_ms,
-                items,
-                due_total,
-                due_remaining: due_total.max(selected_due_remaining),
-                budget_task_count,
-                completed_budget_count,
-                session_minutes,
-                daily_new_limit,
-            };
-            let session = start_session_on_conn(conn, &session).await?;
-            let response = serde_json::to_value(&session)?;
-            complete_operation_on_conn(conn, &input.operation_id, &response, input.now_ms).await?;
-            Ok(session)
+    let tx = async {
+        let operation_fingerprint = operation_fingerprint("start_session", input)?;
+        if let Some(response) =
+            completed_operation_response_on_conn(conn, &input.operation_id, &operation_fingerprint)
+                .await?
+        {
+            return Ok(serde_json::from_value(response)?);
         }
-        .await;
+        begin_operation_on_conn(
+            conn,
+            &input.operation_id,
+            "create_session",
+            &operation_fingerprint,
+            input.now_ms,
+        )
+        .await?;
+
+        let session_id = input.operation_id.clone();
+        let session_minutes = input.session_minutes.unwrap_or(10);
+        let daily_new_limit = input.daily_new_limit.unwrap_or(5);
+        let form_recall_enabled = input.form_recall_enabled.unwrap_or(false);
+        let learning_day = input
+            .learning_day
+            .clone()
+            .unwrap_or_else(|| utc_learning_day(input.now_ms));
+        let items = build_due_plan_items_on_conn(
+            conn,
+            input.now_ms,
+            session_minutes,
+            daily_new_limit,
+            form_recall_enabled,
+            &session_id,
+            &input.timezone,
+            &learning_day,
+        )
+        .await?;
+        let (due_total, due_remaining, budget_task_count, completed_budget_count) =
+            session_counters(&items);
+        let session = LearningSessionPlan {
+            session_id,
+            policy_version: POLICY_VERSION.into(),
+            timezone: input.timezone.clone(),
+            learning_day,
+            status: if has_unfinished_items(&items) {
+                "active"
+            } else {
+                "completed"
+            }
+            .into(),
+            created_at: input.now_ms,
+            updated_at: input.now_ms,
+            items,
+            due_total,
+            due_remaining,
+            budget_task_count,
+            completed_budget_count,
+            session_minutes,
+            daily_new_limit,
+        };
+        let session = start_session_on_conn(conn, &session).await?;
+        let response = serde_json::to_value(&session)?;
+        complete_operation_on_conn(conn, &input.operation_id, &response, input.now_ms).await?;
+        Ok(session)
+    }
+    .await;
     finish_tx(conn, tx).await
 }
 
@@ -375,6 +366,7 @@ pub async fn resume_active_session_on_conn(
     conn: &Connection,
     session_id: Option<&str>,
     learning_day: &str,
+    now_ms: i64,
 ) -> DbResult<Option<LearningSessionPlan>> {
     ensure_learning_schema_on_conn(conn).await?;
     let mut rows = conn.query(
@@ -385,8 +377,22 @@ pub async fn resume_active_session_on_conn(
            ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, updated_at DESC",
         turso::params![learning_day, session_id],
     ).await?;
+    let mut candidates = Vec::new();
     while let Some(row) = rows.next().await? {
-        let mut session = row_to_session(&row)?;
+        candidates.push(row_to_session(&row)?);
+    }
+    drop(rows);
+    for mut session in candidates {
+        if release_expired_items(conn, &mut session.items, now_ms).await? {
+            persist_session_items(conn, &session.session_id, &session.items, now_ms).await?;
+            session.updated_at = now_ms;
+            (
+                session.due_total,
+                session.due_remaining,
+                session.budget_task_count,
+                session.completed_budget_count,
+            ) = session_counters(&session.items);
+        }
         // Old clients left empty and exhausted sessions active. An explicit
         // reload may show their result, but never offer them for continuation.
         if !has_unfinished_items(&session.items) {
@@ -400,6 +406,54 @@ pub async fn resume_active_session_on_conn(
     Ok(None)
 }
 
+async fn release_expired_items(
+    conn: &Connection,
+    items: &mut serde_json::Value,
+    now_ms: i64,
+) -> DbResult<bool> {
+    let mut changed = false;
+    let array = items.as_array_mut().ok_or("invalid learning plan")?;
+    for item in array {
+        if item["status"] != "buried"
+            || item["buried_until"]
+                .as_i64()
+                .is_none_or(|until| until > now_ms)
+        {
+            continue;
+        }
+        let available = match (
+            item["word_id"].as_i64(),
+            item["card_kind"].as_str(),
+            item["expected_revision"].as_i64(),
+        ) {
+            (Some(word_id), Some(kind), Some(revision)) => {
+                let mut rows = conn
+                    .query(
+                        "SELECT 1 FROM srs_schedule s JOIN words w ON w.id = s.word_id
+                     WHERE s.word_id = ?1 AND s.card_kind = ?2 AND s.revision = ?3 AND s.enabled = 1
+                       AND NOT EXISTS (SELECT 1 FROM known_names kn WHERE kn.name = w.lemma)",
+                        turso::params![word_id, kind, revision],
+                    )
+                    .await?;
+                rows.next().await?.is_some()
+            }
+            _ => item["activity"] == "context_cloze",
+        };
+        item["status"] = if available {
+            "pending"
+        } else {
+            "stale_revision"
+        }
+        .into();
+        if let Some(object) = item.as_object_mut() {
+            object.remove("buried_until");
+            object.remove("buried_reason");
+        }
+        changed = true;
+    }
+    Ok(changed)
+}
+
 async fn build_due_plan_items_on_conn(
     conn: &Connection,
     now_ms: i64,
@@ -409,7 +463,7 @@ async fn build_due_plan_items_on_conn(
     _session_id: &str,
     timezone: &str,
     learning_day: &str,
-) -> DbResult<(serde_json::Value, i64)> {
+) -> DbResult<serde_json::Value> {
     let meaning_estimated_ms =
         median_activity_duration_ms_on_conn(conn, "meaning_recall", 30_000).await?;
     let form_estimated_ms =
@@ -424,7 +478,6 @@ async fn build_due_plan_items_on_conn(
     let min_recall_estimated_ms = meaning_estimated_ms.min(form_estimated_ms).max(1);
     let query_limit =
         (budget_ms / min_recall_estimated_ms).clamp(1, 100) + daily_new_limit.max(0) + 8;
-    let due_total = count_due_cards_on_conn(conn, now_ms, form_recall_enabled).await?;
     learning_policy::load_or_initialize_policy_on_conn(conn, timezone, learning_day, now_ms)
         .await?;
     let first_review_quota =
@@ -567,7 +620,7 @@ async fn build_due_plan_items_on_conn(
     )?;
     let mut items = merged.items;
     scope_session_attempt_ids(&mut items, _session_id);
-    Ok((items, due_total))
+    Ok(items)
 }
 
 fn recall_estimated_ms(card_kind: &str, meaning_estimated_ms: i64, form_estimated_ms: i64) -> i64 {
@@ -613,29 +666,6 @@ fn scope_session_attempt_ids(items: &mut serde_json::Value, session_id: &str) {
     }
 }
 
-async fn count_due_cards_on_conn(
-    conn: &Connection,
-    now_ms: i64,
-    form_recall_enabled: bool,
-) -> DbResult<i64> {
-    let mut rows = conn
-        .query(
-            "SELECT COUNT(*) FROM srs_schedule \
-              WHERE enabled = 1 AND (due <= ?1 OR state IN (1,3)) \
-                AND state != 0 \
-                AND COALESCE(legacy_status, '') != 'needs_rebaseline' \
-                AND NOT EXISTS (SELECT 1 FROM known_names kn JOIN words w ON w.id = srs_schedule.word_id WHERE kn.name = w.lemma) \
-                AND (?2 OR card_kind <> 'form_recall')",
-            turso::params![now_ms, form_recall_enabled],
-        )
-        .await?;
-    rows.next()
-        .await?
-        .map(|row| row.get::<i64>(0))
-        .transpose()?
-        .ok_or_else(|| "due count query returned no rows".into())
-}
-
 async fn count_pending_new_targets_on_conn(
     conn: &Connection,
     learning_day: &str,
@@ -661,7 +691,7 @@ async fn count_pending_new_targets_on_conn(
                 .iter()
                 .filter(|item| {
                     item.get("reason").and_then(|v| v.as_str()) == Some("new_target")
-                        && item.get("status").and_then(|v| v.as_str()) == Some("pending")
+                        && matches!(item["status"].as_str(), Some("pending" | "buried"))
                 })
                 .count() as i64;
         }
@@ -871,31 +901,31 @@ pub async fn record_session_item_event_on_conn(
                 mark_session_item(conn, &input.session_id, &input.item_id, "skipped", input.occurred_at, None)
                     .await?;
             }
-            "pause" => {
-                conn.execute(
-                    "UPDATE learning_sessions SET status = 'paused', updated_at = ?1 WHERE session_id = ?2 AND status = 'active'",
-                    turso::params![input.occurred_at, input.session_id.clone()],
-                )
-                .await?;
-            }
-            "resume" => {
-                conn.execute(
-                    "UPDATE learning_sessions SET status = 'active', updated_at = ?1 WHERE session_id = ?2 AND status = 'paused'",
-                    turso::params![input.occurred_at, input.session_id.clone()],
-                )
-                .await?;
+            "pause" | "resume" => {
+                let (from, to) = if input.event == "pause" { ("active", "paused") } else { ("paused", "active") };
+                let changed = conn.execute(
+                    "UPDATE learning_sessions SET status = ?1, updated_at = ?2 WHERE session_id = ?3 AND status = ?4",
+                    turso::params![to, input.occurred_at, input.session_id.clone(), from],
+                ).await?;
+                if changed == 0 {
+                    return Err(format!("learning session is not {from}").into());
+                }
             }
             "reveal" => {
-                let revealed_item =
-                    read_session_item_identity_on_conn(conn, &input.session_id, &input.item_id).await?;
-                mark_session_item_revealed(conn, &input.session_id, &input.item_id, input.occurred_at)
-                    .await?;
+                let mut items = active_session_items(conn, &input.session_id).await?;
+                let item = pending_item_mut(&mut items, &input.item_id)?;
+                let word_id = item["word_id"].as_i64().ok_or("learning session item is missing word_id")?;
+                let card_kind = item["card_kind"].as_str().map(str::to_owned);
+                item["revealed_before_answer"] = true.into();
+                item["assisted"] = true.into();
+                item["revealed_at"] = input.occurred_at.into();
+                persist_session_items(conn, &input.session_id, &items, input.occurred_at).await?;
                 bury_pending_sibling_items_on_conn(
                     conn,
-                    revealed_item.word_id,
+                    word_id,
                     Some(&input.session_id),
                     Some(&input.item_id),
-                    revealed_item.card_kind.as_deref(),
+                    card_kind.as_deref(),
                     input.occurred_at + 30 * 60 * 1000,
                     input.occurred_at,
                 )
@@ -947,7 +977,8 @@ pub async fn submit_review_on_conn(
                     &input.session_id,
                     &input.item_id,
                     "stale_revision",
-                    input.reviewed_at, None,
+                    input.reviewed_at,
+                    None,
                 )
                 .await?;
             }
@@ -1076,7 +1107,8 @@ pub async fn submit_review_on_conn(
             &input.session_id,
             &input.item_id,
             "completed",
-            input.reviewed_at, again,
+            input.reviewed_at,
+            again,
         )
         .await?;
         if is_successful_practice_outcome(&input.rating) {
@@ -1387,7 +1419,7 @@ async fn read_review_item(
     }
     let raw: String = row.get(0)?;
     drop(rows);
-    let items: serde_json::Value = serde_json::from_str(&raw)?;
+    let items = parse_plan_items(&raw)?;
     let Some(array) = items.as_array() else {
         return Err("learning session plan is invalid".into());
     };
@@ -1550,7 +1582,7 @@ async fn reject_recent_independent_success(
     let window_start = input.reviewed_at - 30 * 60 * 1000;
     let mut rows = conn
         .query(
-            "SELECT 1 FROM practice_attempts               WHERE word_id = ?1 AND occurred_at >= ?2 AND occurred_at <= ?3                 AND lower(outcome) IN ('correct', 'success', 'good', 'hard', 'easy')                 AND COALESCE(item_id, '') != ?4                 AND (card_kind IS NULL OR card_kind != ?5)               LIMIT 1",
+            "SELECT 1 FROM practice_attempts               WHERE word_id = ?1 AND occurred_at > ?2 AND occurred_at <= ?3                 AND lower(outcome) IN ('correct', 'success', 'good', 'hard', 'easy')                 AND COALESCE(item_id, '') != ?4                 AND (card_kind IS NULL OR card_kind != ?5)               LIMIT 1",
             turso::params![
                 input.word_id,
                 window_start,
@@ -1630,6 +1662,33 @@ async fn read_current_prompt(
     prompt_from_json(&raw, &lemma, revision)
 }
 
+async fn active_session_items(conn: &Connection, session_id: &str) -> DbResult<serde_json::Value> {
+    let mut rows = conn
+        .query(
+            "SELECT plan_json FROM learning_sessions WHERE session_id = ?1 AND status = 'active'",
+            turso::params![session_id],
+        )
+        .await?;
+    let row = rows.next().await?.ok_or("learning session is not active")?;
+    parse_plan_items(&row.get::<String>(0)?)
+}
+
+fn pending_item_mut<'a>(
+    items: &'a mut serde_json::Value,
+    item_id: &str,
+) -> DbResult<&'a mut serde_json::Value> {
+    let item = items
+        .as_array_mut()
+        .ok_or("learning session plan is invalid")?
+        .iter_mut()
+        .find(|item| item["item_id"] == item_id)
+        .ok_or("learning session item not found")?;
+    if item["status"] != "pending" {
+        return Err("learning session item is not pending".into());
+    }
+    Ok(item)
+}
+
 async fn mark_session_item(
     conn: &Connection,
     session_id: &str,
@@ -1638,39 +1697,12 @@ async fn mark_session_item(
     now: i64,
     again: Option<serde_json::Value>,
 ) -> DbResult<()> {
-    let mut rows = conn
-        .query(
-            "SELECT plan_json FROM learning_sessions WHERE session_id = ?1",
-            turso::params![session_id],
-        )
-        .await?;
-    let Some(row) = rows.next().await? else {
-        return Err("learning session not found".into());
-    };
-    let raw: String = row.get(0)?;
-    let mut items: serde_json::Value = serde_json::from_str(&raw)?;
-    let Some(array) = items.as_array_mut() else {
-        return Err("learning session plan is invalid".into());
-    };
-    let mut matched = false;
-    for item in array.iter_mut() {
-        if item.get("item_id").and_then(|v| v.as_str()) == Some(item_id) {
-            let current_status = item.get("status").and_then(|v| v.as_str());
-            if !matches!(current_status, Some("pending" | "buried")) {
-                return Err("learning session item is not pending".into());
-            }
-            item["status"] = serde_json::Value::String(status.into());
-            if let Some(object) = item.as_object_mut() {
-                object.remove("buried_until");
-                object.remove("buried_reason");
-            }
-            matched = true;
-        }
-    }
-    if !matched {
-        return Err("learning session item not found".into());
-    }
+    let mut items = active_session_items(conn, session_id).await?;
+    pending_item_mut(&mut items, item_id)?["status"] = status.into();
     if let Some(next) = again {
+        let array = items
+            .as_array_mut()
+            .ok_or("learning session plan is invalid")?;
         if !array.iter().any(|item| {
             item["word_id"] == next["word_id"]
                 && item["card_kind"] == next["card_kind"]
@@ -1708,49 +1740,6 @@ async fn persist_session_items(
     Ok(())
 }
 
-#[derive(Debug, Clone)]
-struct SessionItemIdentity {
-    word_id: i64,
-    card_kind: Option<String>,
-}
-
-async fn read_session_item_identity_on_conn(
-    conn: &Connection,
-    session_id: &str,
-    item_id: &str,
-) -> DbResult<SessionItemIdentity> {
-    let mut rows = conn
-        .query(
-            "SELECT plan_json FROM learning_sessions WHERE session_id = ?1",
-            turso::params![session_id],
-        )
-        .await?;
-    let Some(row) = rows.next().await? else {
-        return Err("learning session not found".into());
-    };
-    let raw: String = row.get(0)?;
-    let items: serde_json::Value = serde_json::from_str(&raw)?;
-    let Some(array) = items.as_array() else {
-        return Err("learning session plan is invalid".into());
-    };
-    let Some(item) = array
-        .iter()
-        .find(|item| item.get("item_id").and_then(|v| v.as_str()) == Some(item_id))
-    else {
-        return Err("learning session item not found".into());
-    };
-    Ok(SessionItemIdentity {
-        word_id: item
-            .get("word_id")
-            .and_then(|value| value.as_i64())
-            .ok_or_else(|| "learning session item is missing word_id".to_string())?,
-        card_kind: item
-            .get("card_kind")
-            .and_then(|value| value.as_str())
-            .map(str::to_string),
-    })
-}
-
 async fn bury_pending_sibling_items_on_conn(
     conn: &Connection,
     word_id: i64,
@@ -1762,7 +1751,7 @@ async fn bury_pending_sibling_items_on_conn(
 ) -> DbResult<()> {
     let mut rows = conn
         .query(
-            "SELECT session_id, plan_json FROM learning_sessions WHERE status = 'active'",
+            "SELECT session_id, plan_json FROM learning_sessions WHERE status IN ('active','paused')",
             (),
         )
         .await?;
@@ -1783,7 +1772,10 @@ async fn bury_pending_sibling_items_on_conn(
             {
                 continue;
             }
-            if item.get("status").and_then(|v| v.as_str()) != Some("pending")
+            if !matches!(item["status"].as_str(), Some("pending" | "buried"))
+                || item["buried_until"]
+                    .as_i64()
+                    .is_some_and(|until| until >= buried_until)
                 || item.get("word_id").and_then(|v| v.as_i64()) != Some(word_id)
                 || !is_sibling_item(item, source_card_kind.unwrap_or_default())
             {
@@ -1795,41 +1787,12 @@ async fn bury_pending_sibling_items_on_conn(
             changed = true;
         }
         if changed {
-            let (due_total, due_remaining, budget_task_count, completed_budget_count) =
-                session_counters(&items);
-            updates.push((
-                session_id,
-                serde_json::to_string(&items)?,
-                due_total,
-                due_remaining,
-                budget_task_count,
-                completed_budget_count,
-            ));
+            updates.push((session_id, items));
         }
     }
     drop(rows);
-    for (
-        session_id,
-        plan_json,
-        due_total,
-        due_remaining,
-        budget_task_count,
-        completed_budget_count,
-    ) in updates
-    {
-        conn.execute(
-            "UPDATE learning_sessions SET plan_json = ?1, updated_at = ?2, due_total = ?3, due_remaining = ?4, budget_task_count = ?5, completed_budget_count = ?6 WHERE session_id = ?7",
-            turso::params![
-                plan_json,
-                now,
-                due_total,
-                due_remaining,
-                budget_task_count,
-                completed_budget_count,
-                session_id,
-            ],
-        )
-        .await?;
+    for (session_id, items) in updates {
+        persist_session_items(conn, &session_id, &items, now).await?;
     }
     Ok(())
 }
@@ -1918,7 +1881,7 @@ fn session_counters(items: &serde_json::Value) -> (i64, i64, i64, i64) {
     let due_remaining = array
         .iter()
         .filter(|item| {
-            is_due_reason(item) && item.get("status").and_then(|v| v.as_str()) == Some("pending")
+            is_due_reason(item) && matches!(item["status"].as_str(), Some("pending" | "buried"))
         })
         .count() as i64;
     let budget_task_count = array.len() as i64;
@@ -1934,40 +1897,6 @@ fn session_counters(items: &serde_json::Value) -> (i64, i64, i64, i64) {
     )
 }
 
-async fn mark_session_item_revealed(
-    conn: &Connection,
-    session_id: &str,
-    item_id: &str,
-    now: i64,
-) -> DbResult<()> {
-    let mut rows = conn
-        .query(
-            "SELECT plan_json FROM learning_sessions WHERE session_id = ?1",
-            turso::params![session_id],
-        )
-        .await?;
-    let Some(row) = rows.next().await? else {
-        return Ok(());
-    };
-    let raw: String = row.get(0)?;
-    let mut items: serde_json::Value = serde_json::from_str(&raw)?;
-    if let Some(array) = items.as_array_mut() {
-        for item in array {
-            if item.get("item_id").and_then(|v| v.as_str()) == Some(item_id) {
-                item["revealed_before_answer"] = serde_json::Value::Bool(true);
-                item["assisted"] = serde_json::Value::Bool(true);
-                item["revealed_at"] = serde_json::Value::Number(now.into());
-            }
-        }
-    }
-    conn.execute(
-        "UPDATE learning_sessions SET plan_json = ?1, updated_at = ?2 WHERE session_id = ?3",
-        turso::params![serde_json::to_string(&items)?, now, session_id],
-    )
-    .await?;
-    Ok(())
-}
-
 fn answer_payload(input: &RecordPracticeAttemptInput) -> String {
     serde_json::json!({
         "answer": input.answer,
@@ -1979,7 +1908,7 @@ fn answer_payload(input: &RecordPracticeAttemptInput) -> String {
 fn is_due_reason(item: &serde_json::Value) -> bool {
     matches!(
         item.get("reason").and_then(|v| v.as_str()),
-        Some("due_learning" | "overdue_review" | "due_review" | "new_target" | "old_weak")
+        Some("due_learning" | "overdue_review" | "due_review")
     )
 }
 
@@ -2145,15 +2074,35 @@ pub async fn load_session_on_conn(
         .transpose()
 }
 
+// Plans written by older versions could carry the prompt's creation revision.
+// Only restore the derived revision when the two independent snapshots agree.
+// Submission still checks the live schedule revision and full prompt contents.
+fn parse_plan_items(raw: &str) -> DbResult<serde_json::Value> {
+    let mut items: serde_json::Value = serde_json::from_str(raw)?;
+    if let Some(array) = items.as_array_mut() {
+        for item in array {
+            if let Some(revision) = item["expected_revision"].as_i64() {
+                if matches!(item["status"].as_str(), Some("pending" | "buried"))
+                    && item["card_snapshot"]["revision"] == revision
+                    && item["prompt"]["card_revision"]
+                        .as_i64()
+                        .is_some_and(|old| old < revision)
+                {
+                    item["prompt"]["card_revision"] = revision.into();
+                    item["card_snapshot"]["prompt_json"] = item["prompt"].to_string().into();
+                }
+            }
+        }
+    }
+    Ok(items)
+}
+
 fn row_to_session(row: &turso::Row) -> DbResult<LearningSessionPlan> {
     let plan_json: String = row.get(4)?;
-    let items: serde_json::Value = serde_json::from_str(&plan_json)?;
-    let (json_due_total, json_due_remaining, json_budget_task_count, json_completed_budget_count) =
+    let items = parse_plan_items(&plan_json)?;
+    // Older plans stored a library-wide total until the first attempt.
+    let (due_total, due_remaining, budget_task_count, completed_budget_count) =
         session_counters(&items);
-    let due_total = row.get::<i64>(8).unwrap_or(json_due_total);
-    let due_remaining = row.get::<i64>(9).unwrap_or(json_due_remaining);
-    let budget_task_count = row.get::<i64>(10).unwrap_or(json_budget_task_count);
-    let completed_budget_count = row.get::<i64>(11).unwrap_or(json_completed_budget_count);
     Ok(LearningSessionPlan {
         session_id: row.get(0)?,
         policy_version: row.get(1)?,
@@ -2523,10 +2472,29 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(session.status, "completed");
-        assert!(resume_active_session_on_conn(&conn, None, "2026-09-04")
+        assert!(
+            resume_active_session_on_conn(&conn, None, "2026-09-04", 1_700_000_020_000)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_pending_item_with_old_prompt_revision_remains_gradable() {
+        let conn = setup().await;
+        let word_id = seed_card(&conn, 1).await;
+        let mut session = review_session(word_id, 1, "pending");
+        session.items[0]["prompt"]["card_revision"] = 0.into();
+        start_session_on_conn(&conn, &session).await.unwrap();
+        let resumed = resume_active_session_on_conn(&conn, None, "2026-09-04", 1_700_000_020_000)
             .await
             .unwrap()
-            .is_none());
+            .unwrap();
+        assert_eq!(resumed.items[0]["prompt"]["card_revision"], 1);
+        submit_review_on_conn(&conn, &review_input(word_id, "legacy", "legacy", 1))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -3104,7 +3072,7 @@ mod tests {
 
         let items = session.items.as_array().unwrap();
         assert_eq!(items.len(), 2);
-        assert_eq!(session.due_total, 2);
+        assert_eq!(session.due_total, 0);
         assert!(items
             .iter()
             .all(|item| item.get("reason").and_then(|v| v.as_str()) == Some("new_target")));
@@ -3147,10 +3115,15 @@ mod tests {
         );
         drop(rows);
 
-        let session = resume_active_session_on_conn(&conn, Some("session-1"), "2026-09-04")
-            .await
-            .unwrap()
-            .unwrap();
+        let session = resume_active_session_on_conn(
+            &conn,
+            Some("session-1"),
+            "2026-09-04",
+            1_700_000_020_000,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(session.items[0]["status"], "completed");
     }
 
@@ -3473,7 +3446,7 @@ mod tests {
             .find(|item| item.get("item_id") == second_form.get("item_id"))
             .unwrap();
         assert_eq!(reloaded_form["status"], "buried");
-        assert_eq!(second_reloaded.due_remaining, 1);
+        assert_eq!(second_reloaded.due_remaining, 2);
 
         let mut too_soon = review_input(word_id, "buried-too-soon", "too-soon", 1);
         too_soon.session_id = second.session_id.clone();
@@ -3489,6 +3462,45 @@ mod tests {
             err.contains("buried") || err.contains("sibling"),
             "unexpected error: {err}"
         );
+
+        let expires = input.reviewed_at + 30 * 60 * 1000;
+        let before = resume_active_session_on_conn(
+            &conn,
+            Some(&second.session_id),
+            &second.learning_day,
+            expires - 1,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(before.items[0]["status"], "buried");
+        let after = resume_active_session_on_conn(
+            &conn,
+            Some(&second.session_id),
+            &second.learning_day,
+            expires,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(after.items[0]["status"], "pending");
+        assert!(after.items[0].get("buried_until").is_none());
+        too_soon.reviewed_at = expires;
+        too_soon.update.last_review = Some(expires);
+        submit_review_on_conn(&conn, &too_soon).await.unwrap();
+
+        let stale = resume_active_session_on_conn(
+            &conn,
+            Some(&first.session_id),
+            &first.learning_day,
+            expires,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(stale.items[0]["status"], "stale_revision");
+        assert_eq!(stale.status, "completed");
+        assert_eq!(stale.due_remaining, 0);
     }
 
     #[tokio::test]
@@ -3569,6 +3581,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paused_sessions_reject_item_events_and_allow_idempotent_replay() {
+        let conn = setup().await;
+        let word_id = seed_card(&conn, 1).await;
+        start_review_session(&conn, word_id, 1, "pending").await;
+        let event = |name: &str| SessionItemEventInput {
+            operation_id: format!("event-{name}"),
+            input_fingerprint: name.into(),
+            session_id: "session-1".into(),
+            item_id: "item-1".into(),
+            event: name.into(),
+            occurred_at: 1_700_000_020_000,
+        };
+        let send = async |name: &str| record_session_item_event_on_conn(&conn, &event(name)).await;
+        send("pause").await.unwrap();
+        send("pause").await.unwrap();
+        for name in ["skip", "reveal"] {
+            assert!(send(name).await.unwrap_err().to_string().contains("active"));
+        }
+        let session = send("resume").await.unwrap().session.unwrap();
+        assert_eq!(session.items[0]["status"], "pending");
+        assert!(session.items[0].get("assisted").is_none());
+        send("reveal").await.unwrap();
+        send("skip").await.unwrap();
+        send("skip").await.unwrap();
+        // Replaying a prior operation must not revive the finished session.
+        send("resume").await.unwrap();
+        assert_eq!(
+            load_session_on_conn(&conn, "session-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "completed"
+        );
+    }
+
+    #[tokio::test]
     async fn resume_session_returns_paused_session_without_starting_a_new_one() {
         let conn = setup().await;
         let word_id = seed_card(&conn, 1).await;
@@ -3587,25 +3636,32 @@ mod tests {
         .await
         .unwrap();
 
-        let explicit = resume_active_session_on_conn(&conn, Some("session-1"), "2026-09-04")
-            .await
-            .unwrap()
-            .unwrap();
+        let explicit = resume_active_session_on_conn(
+            &conn,
+            Some("session-1"),
+            "2026-09-04",
+            1_700_000_020_000,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(explicit.session_id, "session-1");
         assert_eq!(explicit.status, "paused");
         assert_eq!(explicit.items.as_array().unwrap().len(), 1);
 
-        let latest = resume_active_session_on_conn(&conn, None, "2026-09-04")
+        let latest = resume_active_session_on_conn(&conn, None, "2026-09-04", 1_700_000_020_000)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(latest.session_id, "session-1");
         assert_eq!(latest.status, "paused");
         for id in [None, Some("session-1")] {
-            assert!(resume_active_session_on_conn(&conn, id, "2026-09-05")
-                .await
-                .unwrap()
-                .is_none());
+            assert!(
+                resume_active_session_on_conn(&conn, id, "2026-09-05", 1_700_000_020_000)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
@@ -3809,7 +3865,7 @@ mod tests {
         assert!(!lemmas.contains(&"nameonly"));
         assert_eq!(lemmas.first(), Some(&"ephemeral"));
         assert!(lemmas.contains(&"newtarget"));
-        assert_eq!(session.due_total, 2);
+        assert_eq!(session.due_total, 1);
         let _ = due_word;
     }
 }
