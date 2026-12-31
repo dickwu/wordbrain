@@ -67,11 +67,13 @@ export async function saveDictionaryApiConfig(
   return invoke<DictionaryApiConfig>('save_dictionary_api_config', { config });
 }
 
-export async function testDictionaryApiConfig(): Promise<DictionaryApiStatus> {
+export async function testDictionaryApiConfig(
+  config?: DictionaryApiConfigInput
+): Promise<DictionaryApiStatus> {
   if (!isTauri()) {
     throw new Error('dictionary API config requires Tauri runtime');
   }
-  return invoke<DictionaryApiStatus>('test_dictionary_api_config');
+  return invoke<DictionaryApiStatus>('test_dictionary_api_config', { config });
 }
 
 export async function listRemoteDictionaries(): Promise<RemoteDictionary[]> {

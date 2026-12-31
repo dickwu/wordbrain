@@ -45,7 +45,7 @@ pub struct DictionaryApiConfigView {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-struct DictionaryApiConfigInput {
+pub struct DictionaryApiConfigInput {
     enabled: Option<bool>,
     server_url: Option<String>,
     api_key: Option<String>,
@@ -154,9 +154,10 @@ pub async fn save_dictionary_api_config(
 
 #[tauri::command]
 pub async fn test_dictionary_api_config(
+    config: Option<DictionaryApiConfigInput>,
     vault: State<'_, KeyVault>,
 ) -> Result<DictionaryApiStatus, String> {
-    let resolved = dictionary_api_resolved_for_test(&vault).await?;
+    let resolved = dictionary_api_resolved_for_test(&vault, config.unwrap_or_default()).await?;
     let dictionaries = fetch_remote_dictionaries_resolved(&resolved).await?;
     Ok(DictionaryApiStatus {
         ok: true,
@@ -353,10 +354,28 @@ async fn dictionary_api_resolved(
 
 async fn dictionary_api_resolved_for_test(
     vault: &State<'_, KeyVault>,
+    draft: DictionaryApiConfigInput,
 ) -> Result<DictionaryApiResolved, String> {
     let stored = load_dictionary_api_config().await?;
-    if stored.server_url.trim().is_empty() {
+    let server_url = normalize_dictionary_api_server_url(
+        draft.server_url.as_deref().unwrap_or(&stored.server_url),
+    )?;
+    if server_url.is_empty() {
         return Err("dictionary API server URL is not configured".to_string());
+    }
+    if let Some(key) = draft
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    {
+        return Ok(DictionaryApiResolved {
+            server_url,
+            api_key: key.to_owned(),
+        });
+    }
+    if server_url != stored.server_url {
+        return Err("Enter an API key to test a different server.".into());
     }
     let Some(api_key) = vault
         .get(DICTIONARY_API_KEY_PROVIDER)

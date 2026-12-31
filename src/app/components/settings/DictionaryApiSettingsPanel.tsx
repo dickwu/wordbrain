@@ -91,11 +91,14 @@ export function DictionaryApiSettingsPanel() {
     setStatus(null);
     setOk(null);
     try {
-      const saved = await save();
-      if (!saved) return;
-      const result = await testDictionaryApiConfig();
+      const result = await testDictionaryApiConfig({
+        serverUrl,
+        apiKey: apiKey.trim() || undefined,
+      });
       setOk(result.ok);
-      setStatus(result.message);
+      setStatus(
+        `${result.message} Test only. ${enabled ? 'Save to apply changes.' : 'Lookups disabled in this form.'}`
+      );
     } catch (err) {
       setOk(false);
       setStatus(String(err));
@@ -134,33 +137,58 @@ export function DictionaryApiSettingsPanel() {
               Lookups use only the configured Dictionary API.
             </Text>
           </Space>
-          <Switch checked={enabled} onChange={setEnabled} />
+          <Switch
+            checked={enabled}
+            onChange={(v) => {
+              setStatus(null);
+              setEnabled(v);
+            }}
+            disabled={testing}
+          />
         </Space>
 
         <Input
           size="small"
           placeholder="http://server-ip-or-domain:8080"
           value={serverUrl}
-          onChange={(event) => setServerUrl(event.target.value)}
+          disabled={testing}
+          onChange={(event) => {
+            setStatus(null);
+            setServerUrl(event.target.value);
+          }}
           onPressEnter={() => void save()}
         />
         <Input.Password
           size="small"
           placeholder={hasApiKey ? 'API key saved' : 'API key'}
           value={apiKey}
-          onChange={(event) => setApiKey(event.target.value)}
+          disabled={testing}
+          onChange={(event) => {
+            setStatus(null);
+            setApiKey(event.target.value);
+          }}
           autoComplete="off"
           onPressEnter={() => void save()}
         />
 
         <Space wrap>
-          <Button size="small" type="primary" loading={saving} onClick={() => void save()}>
+          <Button
+            size="small"
+            type="primary"
+            disabled={testing}
+            loading={saving}
+            onClick={() => void save()}
+          >
             Save
           </Button>
-          <Button size="small" loading={testing} onClick={() => void test()}>
+          <Button size="small" disabled={saving} loading={testing} onClick={() => void test()}>
             Test
           </Button>
-          <Button size="small" disabled={!hasApiKey} onClick={() => void clearKey()}>
+          <Button
+            size="small"
+            disabled={testing || saving || !hasApiKey}
+            onClick={() => void clearKey()}
+          >
             Clear key
           </Button>
           <Tag color={enabled ? 'processing' : 'default'}>{enabled ? 'enabled' : 'disabled'}</Tag>
