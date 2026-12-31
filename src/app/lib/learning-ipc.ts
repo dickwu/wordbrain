@@ -32,6 +32,7 @@ export interface StartLearningSessionInput {
 }
 
 export interface AddLearningCardInput {
+  scheduler_version: string;
   operation_id: string;
   input_fingerprint: string;
   lemma: string;
@@ -74,6 +75,7 @@ export interface PauseLearningSessionInput {
 }
 
 export interface CaptureLearningTargetInput {
+  scheduler_version: string;
   operation_id: string;
   input_fingerprint: string;
   lemma: string;

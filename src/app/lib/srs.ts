@@ -4,6 +4,7 @@
 
 import {
   createEmptyCard,
+  FSRSVersion,
   fsrs as buildFsrs,
   Rating,
   State,
@@ -13,6 +14,9 @@ import {
   type FSRSParameters,
   type Grade,
 } from 'ts-fsrs';
+
+// Record the installed scheduler package, independent of the version on an older card.
+export const SCHEDULER_VERSION = `ts-fsrs@${FSRSVersion.replace(/^v/, '')}`;
 
 export type SrsRating = 'again' | 'hard' | 'good' | 'easy';
 export type CardKind = 'meaning_recall' | 'form_recall';

@@ -30,13 +30,14 @@ import {
 } from '@/app/lib/learning-ipc';
 import {
   buildReviewOperationFingerprint,
+  isFsrsEligible,
   DEFAULT_DAILY_NEW_LIMIT,
   DEFAULT_SESSION_MINUTES,
   learningDay,
 } from '@/app/lib/learning';
 import { getSetting, isTauri } from '@/app/lib/ipc';
 import { recoveryStorageKey } from '@/app/lib/recovery-storage';
-import { previewSchedule, schedule } from '@/app/lib/srs';
+import { previewSchedule, schedule, SCHEDULER_VERSION } from '@/app/lib/srs';
 import { LEARNING_TIMEZONE_KEY, useSettingsStore } from '@/app/stores/settingsStore';
 
 interface UseDailyLearningResult {
@@ -51,7 +52,7 @@ interface UseDailyLearningResult {
   submitAttempt: (attempt: LearningAttemptSubmit) => Promise<void>;
   skipAttempt: (attempt: LearningAttemptSubmit) => Promise<void>;
   revealItem: (sessionId: string, itemId: string, attemptId?: string) => Promise<void>;
-  captureTarget: (input: LearningCaptureInput) => Promise<LearningCaptureOutcome | void>;
+  captureTarget: (input: LearningCaptureInput) => Promise<LearningCaptureOutcome>;
   enableFormRecallForItem: (item: LearningReviewItem) => Promise<void>;
 }
 
@@ -287,7 +288,7 @@ export function useDailyLearning(): UseDailyLearningResult {
 
   const captureTarget = useCallback(
     async (input: LearningCaptureInput) => {
-      if (!isTauri()) return;
+      if (!isTauri()) throw new Error('Adding to Learning requires the desktop app.');
       setLoading(true);
       setError(null);
       const now = Date.now();
@@ -297,6 +298,7 @@ export function useDailyLearning(): UseDailyLearningResult {
           input_fingerprint: JSON.stringify(input),
           ...input,
           accepted_forms: input.accepted_answers,
+          scheduler_version: SCHEDULER_VERSION,
           now_ms: now,
         };
         const outcome = await captureLearningTarget(payload);
@@ -342,6 +344,7 @@ export function useDailyLearning(): UseDailyLearningResult {
       });
       try {
         await addLearningCard({
+          scheduler_version: SCHEDULER_VERSION,
           operation_id: `add-form-recall:${item.word_id}:${item.prompt.card_revision}`,
           input_fingerprint: inputFingerprint,
           lemma: item.lemma,
@@ -576,17 +579,20 @@ function buildSubmission({
   reviewedAt: number;
   sessionTimezone: string;
 }): PendingSubmission {
+  const result = {
+    activity: item.activity,
+    outcome: attempt.outcome,
+    assisted: attempt.assisted,
+    revealedBeforeAnswer: attempt.revealed_before_answer,
+  };
   if (
-    !attempt.assisted &&
-    !attempt.revealed_before_answer &&
-    attempt.rating &&
+    isFsrsEligible(result) &&
+    attempt.rating === result.outcome &&
     card &&
     item.card_kind &&
-    isRecallActivity(item.activity) &&
     typeof attempt.expected_revision === 'number'
   ) {
     const update = schedule(card, attempt.rating, reviewedAt);
-    const schedulerVersion = card.scheduler_version ?? 'ts-fsrs';
     const input: SubmitReviewInput = {
       operation_id: attempt.operation_id,
       input_fingerprint: buildReviewOperationFingerprint({
@@ -598,19 +604,19 @@ function buildSubmission({
         expected_revision: attempt.expected_revision,
         update,
         reviewed_at: reviewedAt,
-        scheduler_version: schedulerVersion,
+        scheduler_version: SCHEDULER_VERSION,
       }),
       session_id: attempt.session_id,
       item_id: attempt.item_id,
       attempt_id: attempt.attempt_id,
       word_id: wordId,
       card_kind: item.card_kind,
-      activity: item.activity === 'form_recall' ? 'form_recall' : 'meaning_recall',
+      activity: result.activity,
       rating: attempt.rating,
       expected_revision: attempt.expected_revision,
       update,
       reviewed_at: reviewedAt,
-      scheduler_version: schedulerVersion,
+      scheduler_version: SCHEDULER_VERSION,
       params_json: card.params_json ?? '{}',
       timezone: sessionTimezone,
       learning_day: learningDay(reviewedAt, sessionTimezone),

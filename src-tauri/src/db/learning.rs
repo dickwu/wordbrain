@@ -137,6 +137,9 @@ pub struct RecordPracticeAttemptOutcome {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub struct AddLearningCardInput {
+    // Preserve old operation fingerprints when replaying an unversioned capture.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduler_version: Option<String>,
     pub operation_id: String,
     pub input_fingerprint: String,
     pub lemma: String,
@@ -856,12 +859,13 @@ pub async fn add_learning_card_on_conn(
                     scheduled_days, reps, lapses, last_review, due, revision, schedule_epoch, \
                     scheduler_version, params_json, prompt_json, enabled, legacy_status) \
                  VALUES (?1, ?2, 0, 0, 0.0, 5.0, 0, 0, 0, 0, NULL, ?3, 0, 0, \
-                    'ts-fsrs@5.4.2', '{}', ?4, 1, NULL)",
+                    ?5, '{}', ?4, 1, NULL)",
                 turso::params![
                     word_id,
                     card_kind,
                     input.now_ms,
                     serde_json::to_string(&input.prompt)?,
+                    input.scheduler_version.as_deref().unwrap_or("ts-fsrs"),
                 ],
             )
             .await?;
@@ -1072,8 +1076,8 @@ pub async fn submit_review_on_conn(
         .await?;
         conn.execute(
             "INSERT INTO srs_review_log \
-               (word_id, card_kind, schedule_epoch, operation_id, rating, reviewed_at, before_json, after_json, params_json) \
-             VALUES (?1, ?2, (SELECT schedule_epoch FROM srs_schedule WHERE word_id = ?1 AND card_kind = ?2), ?3, ?4, ?5, ?6, ?7, ?8)",
+               (word_id, card_kind, schedule_epoch, operation_id, rating, reviewed_at, before_json, after_json, params_json, scheduler_version) \
+             VALUES (?1, ?2, (SELECT schedule_epoch FROM srs_schedule WHERE word_id = ?1 AND card_kind = ?2), ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             turso::params![
                 input.word_id,
                 input.card_kind.clone(),
@@ -1083,6 +1087,7 @@ pub async fn submit_review_on_conn(
                 before_json,
                 after_json,
                 input.params_json.clone(),
+                input.scheduler_version.as_str(),
             ],
         )
         .await?;
@@ -2009,6 +2014,9 @@ fn validate_review(input: &SubmitReviewInput) -> DbResult<()> {
 }
 
 fn validate_add_learning_card(input: &AddLearningCardInput) -> DbResult<()> {
+    if let Some(version) = &input.scheduler_version {
+        require_id("scheduler_version", version)?;
+    }
     require_id("operation_id", &input.operation_id)?;
     if input.lemma.trim().is_empty() {
         return Err("lemma cannot be empty".into());
@@ -2255,7 +2263,8 @@ mod tests {
               reviewed_at INTEGER NOT NULL,
               before_json TEXT,
               after_json TEXT,
-              params_json TEXT
+              params_json TEXT,
+              scheduler_version TEXT
             );
             ",
         )

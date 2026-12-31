@@ -148,6 +148,7 @@ export function isFsrsEligible(input: {
   );
 }
 
+/** @deprecated Historical policy fixture. Rust owns sibling burial and restoration. */
 export function shouldBurySibling(input: {
   current: { word_id: number; card_kind: CardKind | null };
   completed: Array<{
@@ -166,6 +167,7 @@ export function shouldBurySibling(input: {
   });
 }
 
+/** @deprecated Historical policy fixture only. Start sessions through startLearningSession. */
 export function buildLearningPlan(input: CandidatePolicyInput): LearningPlanItem[] {
   const budgetMs = (input.sessionMinutes ?? DEFAULT_SESSION_MINUTES) * 60 * 1000;
   const dailyNewRemaining = Math.max(0, input.dailyNewRemaining ?? 0);

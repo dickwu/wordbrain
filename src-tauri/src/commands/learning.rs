@@ -42,6 +42,7 @@ pub async fn capture_learning_target(
         "snapshot": input.prompt_snapshot,
     });
     let add = db::learning::AddLearningCardInput {
+        scheduler_version: input.scheduler_version,
         operation_id: input.operation_id,
         input_fingerprint: input.input_fingerprint,
         lemma: input.lemma,
@@ -149,6 +150,7 @@ pub struct PauseLearningSessionInput {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct CaptureLearningTargetInput {
+    pub scheduler_version: Option<String>,
     pub operation_id: String,
     pub input_fingerprint: String,
     pub lemma: String,

@@ -760,6 +760,43 @@ async fn t01_t03_review_operations_are_idempotent_and_stale_revision_loses_witho
 }
 
 #[tokio::test]
+async fn capture_and_review_record_the_scheduler_that_performed_each_operation() {
+    let (_dir, conn) = setup().await;
+    let mut capture = AddLearningCardInput {
+        scheduler_version: Some(" ".into()),
+        operation_id: "versioned-capture".into(),
+        input_fingerprint: "versioned-capture".into(),
+        lemma: "versioned".into(),
+        card_kind: None,
+        prompt: serde_json::json!({"gloss":"versioned", "card_revision":0, "prompt_version":1}),
+        now_ms: NOW,
+    };
+    assert!(add_learning_card_on_conn(&conn, &capture).await.is_err());
+    capture.scheduler_version = Some("ts-fsrs@6.0.0".into());
+    add_learning_card_on_conn(&conn, &capture).await.unwrap();
+    let session =
+        start_learning_session_on_conn(&conn, &start_input("versioned-plan", 10, 5, false))
+            .await
+            .unwrap();
+    let item = first_item(&session);
+    assert_eq!(item["card_snapshot"]["scheduler_version"], "ts-fsrs@6.0.0");
+    let mut review = review_input(
+        "versioned-rating",
+        "versioned-rating",
+        &session,
+        &item,
+        "good",
+        NOW + DAY,
+    );
+    review.scheduler_version = "ts-fsrs@6.0.1".into();
+    submit_review_on_conn(&conn, &review).await.unwrap();
+    let mut rows = conn.query("SELECT s.scheduler_version, l.scheduler_version FROM srs_schedule s JOIN srs_review_log l ON s.word_id = l.word_id AND s.card_kind = l.card_kind WHERE l.operation_id = 'versioned-rating'", ()).await.unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), review.scheduler_version);
+    assert_eq!(row.get::<String>(1).unwrap(), review.scheduler_version);
+}
+
+#[tokio::test]
 async fn capture_returns_actual_classification_and_keeps_known_words() {
     let (_dir, conn) = setup().await;
     for (lemma, state, expected) in [
@@ -773,6 +810,7 @@ async fn capture_returns_actual_classification_and_keeps_known_words() {
         let outcome = add_learning_card_on_conn(
             &conn,
             &AddLearningCardInput {
+                scheduler_version: None,
                 operation_id: lemma.into(),
                 input_fingerprint: lemma.into(),
                 lemma: lemma.into(),
@@ -794,6 +832,7 @@ async fn capture_returns_actual_classification_and_keeps_known_words() {
 async fn t02_same_operation_id_same_fingerprint_but_different_payload_is_rejected() {
     let (_dir, conn) = setup().await;
     let first = AddLearningCardInput {
+        scheduler_version: None,
         operation_id: "t02-op".into(),
         input_fingerprint: "caller-reused-fingerprint".into(),
         lemma: "payload-one".into(),
@@ -804,6 +843,7 @@ async fn t02_same_operation_id_same_fingerprint_but_different_payload_is_rejecte
     add_learning_card_on_conn(&conn, &first).await.unwrap();
 
     let second = AddLearningCardInput {
+        scheduler_version: None,
         operation_id: "t02-op".into(),
         input_fingerprint: "caller-reused-fingerprint".into(),
         lemma: "payload-two".into(),

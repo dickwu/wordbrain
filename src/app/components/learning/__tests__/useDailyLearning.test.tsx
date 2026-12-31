@@ -1,12 +1,20 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { useWordStore } from '@/app/stores/wordStore';
 import { ReviewSession } from '@/app/components/srs/ReviewSession';
-import { act, render as renderComponent, screen, waitFor, fireEvent } from '@testing-library/react';
+import {
+  act,
+  renderHook,
+  render as renderComponent,
+  screen,
+  waitFor,
+  fireEvent,
+} from '@testing-library/react';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { useDailyLearning } from '../useDailyLearning';
 import type { LearningCaptureInput } from '@/app/components/dictionary/WordLookupModal';
 import { learningDay } from '@/app/lib/learning';
 import { CARD_STATE } from '@/app/lib/srs';
+import { FSRSVersion } from 'ts-fsrs';
 import type { LearningPlanItem, LearningSessionPlan } from '@/app/lib/learning-ipc';
 import { recoveryStorageKey, setRecoveryDatabaseIdentity } from '@/app/lib/recovery-storage';
 
@@ -44,6 +52,7 @@ import {
 import { getSetting } from '@/app/lib/ipc';
 
 const now = 1_800_000_000_000;
+const runningScheduler = `ts-fsrs@${FSRSVersion.replace(/^v/, '')}`;
 
 const client = new QueryClient();
 function render(children: React.ReactNode) {
@@ -232,7 +241,7 @@ function baseSession(): TestSession {
           last_review: now - 86_400_000,
           due: now - 1,
           revision: 4,
-          scheduler_version: 'ts-fsrs',
+          scheduler_version: 'ts-fsrs@5.4.2',
           params_json: '{}',
         },
       } satisfies LearningPlanItem,
@@ -431,6 +440,7 @@ describe('useDailyLearning', () => {
         lemma: 'ephemeral',
         focus_sense: 'short-lived',
         accepted_forms: ['brief'],
+        scheduler_version: runningScheduler,
         now_ms: now,
       })
     );
@@ -445,6 +455,7 @@ describe('useDailyLearning', () => {
         rating: 'again',
         expected_revision: 4,
         reviewed_at: now,
+        scheduler_version: runningScheduler,
         timezone: 'UTC',
         learning_day: learningDay(now, 'UTC'),
         update: expect.objectContaining({ due: expect.any(Number) }),
@@ -575,6 +586,7 @@ describe('useDailyLearning', () => {
     expect(addLearningCard).toHaveBeenCalledWith(
       expect.objectContaining({
         operation_id: 'add-form-recall:1:4',
+        scheduler_version: runningScheduler,
         lemma: 'ephemeral',
         card_kind: 'form_recall',
         prompt: expect.objectContaining({
@@ -727,4 +739,24 @@ describe('useDailyLearning', () => {
       )
     );
   });
+});
+
+it('rejects capture outside the desktop host instead of acknowledging a no-op', async () => {
+  const { result } = renderHook(useDailyLearning, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  await expect(
+    result.current.captureTarget({
+      lemma: 'run',
+      surface: 'ran',
+      focus_sense: 'move',
+      accepted_answers: [],
+      dictionary_slug: null,
+      dictionary_name: null,
+      entry_headword: null,
+      prompt_snapshot: { query: 'run', html: null, text: null },
+    })
+  ).rejects.toThrow(/desktop/i);
 });
