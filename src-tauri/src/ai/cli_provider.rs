@@ -105,6 +105,8 @@ pub struct CliResponse {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CliError {
+    #[error("CLI returned empty or malformed structured output")]
+    InvalidOutput,
     #[error("subprocess timed out after {0:?}")]
     Timed(Duration),
     #[error("subprocess exited with status {status}: {stderr}")]
@@ -195,6 +197,15 @@ pub async fn invoke(inv: CliInvocation<'_>) -> Result<CliResponse, CliError> {
     }
 
     let parsed = parse_response(inv.channel, &stdout)?;
+    if stdout.trim().is_empty()
+        || inv.schema.is_some_and(|schema| {
+            !parsed
+                .as_ref()
+                .is_some_and(|value| matches_output_shape(value, schema))
+        })
+    {
+        return Err(CliError::InvalidOutput);
+    }
 
     Ok(CliResponse {
         channel: inv.channel,
@@ -454,6 +465,39 @@ fn write_temp_schema(schema: &Value) -> std::io::Result<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// Check the shapes used by our prompts before picking a provider. Domain
+/// constraints such as the identities of story targets stay in the commands.
+fn matches_output_shape(value: &Value, schema: &Value) -> bool {
+    match schema["type"].as_str() {
+        Some("object") => {
+            value.is_object()
+                && schema["required"].as_array().is_none_or(|keys| {
+                    keys.iter().all(|key| {
+                        key.as_str().is_some_and(|key| {
+                            value.get(key).is_some_and(|v| {
+                                matches_output_shape(v, &schema["properties"][key])
+                            })
+                        })
+                    })
+                })
+        }
+        Some("array") => value.as_array().is_some_and(|items| {
+            items.len() as u64 >= schema["minItems"].as_u64().unwrap_or(0)
+                && items
+                    .iter()
+                    .all(|item| matches_output_shape(item, &schema["items"]))
+        }),
+        Some("integer") => value.is_i64(),
+        Some("string") => value.as_str().is_some_and(|text| {
+            (schema["minLength"].as_u64().unwrap_or(0) == 0 || !text.trim().is_empty())
+                && schema["enum"]
+                    .as_array()
+                    .is_none_or(|allowed| allowed.contains(value))
+        }),
+        _ => !value.is_null(),
+    }
+}
+
 /// Channel-specific parser. `claude -p --output-format=json` returns a
 /// structured object whose `result` field carries the model's text payload —
 /// when that text is JSON we surface the parsed value to callers.
@@ -534,6 +578,28 @@ mod tests {
         std::fs::set_permissions(&path, perm).unwrap();
         let os = OsString::from(path);
         (tmp, os)
+    }
+
+    #[tokio::test]
+    async fn invalid_structured_responses_fail_before_channel_selection() {
+        let schema = crate::ai::prompts::mcq_explanation::schema();
+        for payload in [
+            "",
+            r#"{"result":""}"#,
+            r#"{"result":"not JSON"}"#,
+            r#"{"structured_output":{}}"#,
+            r#"{"structured_output":{"explanation":"  "}}"#,
+            r#"{"structured_output":{"explanation":42}}"#,
+        ] {
+            let (_keep, fake) = echo_binary(payload);
+            let result = invoke(
+                CliInvocation::new(CliChannel::ClaudeP, "ignored")
+                    .with_binary_override(&fake)
+                    .with_schema(&schema),
+            )
+            .await;
+            assert!(result.is_err(), "unexpected success: {payload}");
+        }
     }
 
     #[tokio::test]
