@@ -1427,7 +1427,10 @@ async fn read_review_item(
         return Err("learning session not found".into());
     };
     let session_status: String = row.get(1)?;
-    if session_status != "active" {
+    // A concurrent loser can arrive after the winner closed the session.
+    // Permit identity validation for the stale-revision response only. The
+    // second pass still requires an active session before any grading.
+    if session_status != "active" && (require_pending_checks || session_status != "completed") {
         return Err("learning session is not active".into());
     }
     let raw: String = row.get(0)?;
