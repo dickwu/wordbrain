@@ -80,25 +80,30 @@ const words = ['trepidation', 'brilliant'].map((lemma, i) => ({
   state: 'learning',
 }));
 
+function delayFeedback() {
+  let finish!: () => void;
+  invokeMock.mockImplementation(
+    async (cmd: string, { input } = {} as { input: SubmitWritingInput }) => {
+      if (cmd === 'recent_practice_words') return words;
+      await new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return {
+        ...input,
+        status: 'completed',
+        corrected_text: 'A corrected sentence.',
+        new_usage_count: 1,
+        diff_spans: [],
+        usage_verdict: 'correct',
+      };
+    }
+  );
+  return () => finish();
+}
+
 describe('WritingView', () => {
   it('routes delayed feedback to its original word without replacing another draft', async () => {
-    let finish!: () => void;
-    invokeMock.mockImplementation(
-      async (cmd: string, { input } = {} as { input: SubmitWritingInput }) => {
-        if (cmd === 'recent_practice_words') return words;
-        await new Promise<void>((resolve) => {
-          finish = resolve;
-        });
-        return {
-          ...input,
-          status: 'completed',
-          corrected_text: 'A corrected sentence.',
-          new_usage_count: 1,
-          diff_spans: [],
-          usage_verdict: 'correct',
-        };
-      }
-    );
+    const finish = delayFeedback();
     await renderWriting();
     await activeEditor('trepidation');
     fireEvent.click(screen.getByText('Submit for grading'));
@@ -113,6 +118,22 @@ describe('WritingView', () => {
     fireEvent.click(await screen.findByText('Keep mine'));
     fireEvent.click(screen.getByText('Next word'));
     await activeEditor('A brilliant draft.');
+  });
+
+  it('leaves a newer edit intact when feedback for the same word arrives', async () => {
+    const finish = delayFeedback();
+    const view = await renderWriting();
+    const editor = await activeEditor('trepidation');
+    fireEvent.click(screen.getByText('Submit for grading'));
+    act(() => {
+      editor.commands.setContent('A newer draft.');
+    });
+    await act(async () => finish());
+    expect(screen.queryByText('Accept rewrite')).toBeNull();
+    view.unmount();
+    await renderWriting();
+    await activeEditor('A newer draft.');
+    expect(screen.queryByText('Retry feedback')).toBeNull();
   });
 
   it('rejects oversized UTF-8 before freezing and submits the edited sentence', async () => {
