@@ -6,6 +6,10 @@ Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.3.2] — 2026-12-31
 
+### Changed
+
+- Updated JavaScript and Rust dependencies.
+
 ### Fixed
 
 - Daily learning: exhausted or empty sessions now close properly, pause is enforced, buried siblings are released, and prompt revisions stay in sync across reviews so later grading isn't rejected.

@@ -31,15 +31,15 @@ turso = "0.6.0-pre"
 log = "0.4"
 futures-util = "0.3"
 anyhow = "1"
-sha1 = "0.10"
+sha1 = "0.11"
 tauri-plugin-stronghold = "2"
 url = "2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
-quick-xml = "0.36"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+quick-xml = "0.43"
 # AI provider chain (ai/cli_provider.rs, ai/chain.rs)
-thiserror = "1"
+thiserror = "2"
 tempfile = "3"
-which = "6"
+which = "8"
 
 # tauri-plugin-connector ships dev-only instrumentation that pulls xcap →
 # libspa/pipewire (Linux) and extra connector dependencies transitively. Kept
@@ -47,7 +47,7 @@ which = "6"
 # `tauri build` (release) never compiles it. `bun run tauri:dev` enables the
 # feature (see package.json).
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-tauri-plugin-connector = { version = "0.9", optional = true }
+tauri-plugin-connector = { version = "0.18", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
