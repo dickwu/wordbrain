@@ -7,7 +7,13 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
 }));
 
-import { formatRelative, isDocumentKind, splitMaterials } from '../WordProfileDrawer';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import {
+  WordProfileDrawer,
+  formatRelative,
+  isDocumentKind,
+  splitMaterials,
+} from '../WordProfileDrawer';
 import type { MaterialForWord } from '@/app/lib/ipc';
 
 function mat(overrides: Partial<MaterialForWord>): MaterialForWord {
@@ -180,23 +186,25 @@ afterEach(() => {
 });
 
 async function renderDrawer() {
-  const { WordProfileDrawer } = await import('../WordProfileDrawer');
+  const client = new QueryClient();
   const onOpenMaterial = vi.fn<(m: MaterialForWord) => void>();
   const onLookup = vi.fn<(l: string) => void>();
   const utils = render(
-    <ConfigProvider>
-      <AntApp>
-        <WordProfileDrawer
-          lemma="serendipity"
-          onClose={() => {}}
-          onOpenMaterial={onOpenMaterial}
-          onLookup={onLookup}
-        />
-      </AntApp>
-    </ConfigProvider>
+    <QueryClientProvider client={client}>
+      <ConfigProvider>
+        <AntApp>
+          <WordProfileDrawer
+            lemma="serendipity"
+            onClose={() => {}}
+            onOpenMaterial={onOpenMaterial}
+            onLookup={onLookup}
+          />
+        </AntApp>
+      </ConfigProvider>
+    </QueryClientProvider>
   );
   await waitFor(() => expect(screen.getByText('Memory evidence')).toBeDefined());
-  return { ...utils, onOpenMaterial, onLookup };
+  return { ...utils, client, onOpenMaterial, onLookup };
 }
 
 describe('splitMaterials', () => {
@@ -343,6 +351,14 @@ describe('WordProfileDrawer', () => {
     );
   });
 
+  it('invalidates words queries after marking known', async () => {
+    const { client } = await renderDrawer();
+    client.setQueryData(['words', 'all'], []);
+    invokeMock.mockResolvedValueOnce(undefined);
+    fireEvent.click(screen.getByText('Mark known'));
+    await waitFor(() => expect(client.getQueryState(['words', 'all'])?.isInvalidated).toBe(true));
+  });
+
   it('reloads the profile when a prompt edit is stale', async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'word_profile') return PROFILE_FIXTURE;
@@ -362,6 +378,7 @@ describe('WordProfileDrawer', () => {
         ([cmd]) => cmd === 'word_profile'
       ).length;
       expect(profileCallsAfter).toBeGreaterThan(profileCallsBefore);
+      expect(screen.getByText(/Reopen Edit prompt/)).toBeDefined();
     });
   });
 });

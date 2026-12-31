@@ -1,5 +1,6 @@
 'use client';
 
+import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   App as AntApp,
@@ -122,6 +123,7 @@ export function WordProfileDrawer({
   onLookup,
 }: WordProfileDrawerProps) {
   const { message, modal } = AntApp.useApp();
+  const queryClient = useQueryClient();
   const [profile, setProfile] = useState<WordProfileIpc | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -181,6 +183,7 @@ export function WordProfileDrawer({
       try {
         await setWordStateIpc(lemma, state);
         useWordStore.getState().setState(lemma, state);
+        void queryClient.invalidateQueries({ queryKey: ['words'] });
         void refreshLearningCount();
         message.success(
           <span>
@@ -194,7 +197,7 @@ export function WordProfileDrawer({
         setMutating(false);
       }
     },
-    [lemma, message, reload]
+    [lemma, message, queryClient, reload]
   );
 
   const closePromptEditor = useCallback(() => {
@@ -246,7 +249,10 @@ export function WordProfileDrawer({
     } catch (e) {
       const text = String(e);
       if (text.toLowerCase().includes('stale')) {
-        message.warning('This card changed elsewhere; reloaded the latest prompt before saving.');
+        setEditingCard(null);
+        message.warning(
+          'This card changed elsewhere. Reopen Edit prompt to review the latest version.'
+        );
         await reload(lemma);
       } else {
         message.error(`update_learning_card_prompt failed: ${e}`);

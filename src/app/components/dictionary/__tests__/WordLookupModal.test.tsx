@@ -19,8 +19,9 @@ vi.mock('@/app/lib/ipc', () => ({
   unmarkKnownIpc: vi.fn(async () => {}),
 }));
 
-import { isInSrs } from '@/app/lib/ipc';
-import { lookupRemoteDictionary } from '@/app/lib/dict';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { isInSrs, markKnownIpc } from '@/app/lib/ipc';
+import { lookupRemoteDictionary, listRemoteDictionaries } from '@/app/lib/dict';
 import { buildDictionaryFrameSrcDoc, WordLookupModal } from '../WordLookupModal';
 
 // Comfortably longer than the modal's AUTO_SEARCH_DEBOUNCE_MS (450ms) so a
@@ -29,11 +30,13 @@ const AUTO_SEARCH_SETTLE_MS = 700;
 
 function renderModal(initialQuery = 'automatic', extraProps = {}) {
   return render(
-    <ConfigProvider>
-      <AntApp>
-        <WordLookupModal visible initialQuery={initialQuery} onClose={() => {}} {...extraProps} />
-      </AntApp>
-    </ConfigProvider>
+    <QueryClientProvider client={new QueryClient()}>
+      <ConfigProvider>
+        <AntApp>
+          <WordLookupModal visible initialQuery={initialQuery} onClose={() => {}} {...extraProps} />
+        </AntApp>
+      </ConfigProvider>
+    </QueryClientProvider>
   );
 }
 
@@ -44,6 +47,17 @@ describe('WordLookupModal SRS controls', () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  it('keeps the modal open if marking known fails', async () => {
+    vi.mocked(isInSrs).mockResolvedValue(false);
+    vi.mocked(markKnownIpc).mockRejectedValueOnce(new Error('write failed'));
+    const onClose = vi.fn();
+    renderModal('alpha', { onClose });
+    fireEvent.click(await screen.findByRole('button', { name: /mark known/i }));
+    expect(onClose).not.toHaveBeenCalled();
+    await screen.findByText(/write failed/);
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it('shows Add to SRS when the word is not scheduled', async () => {
@@ -209,6 +223,38 @@ describe('WordLookupModal auto-search', () => {
       { timeout: 2000 }
     );
     expect(lookupRemoteDictionary).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not repeat an immediate manual search after the debounce period', async () => {
+    renderModal('');
+    const input = screen.getByPlaceholderText('Look up a word');
+    fireEvent.change(input, { target: { value: 'alpha' } });
+    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', keyCode: 13 });
+    await waitFor(() => expect(lookupRemoteDictionary).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, AUTO_SEARCH_SETTLE_MS));
+    expect(lookupRemoteDictionary).toHaveBeenCalledTimes(1);
+  });
+
+  it('refreshes for the selected dictionary', async () => {
+    vi.mocked(listRemoteDictionaries).mockResolvedValueOnce([
+      { slug: 'test', name: 'Test dictionary', indexUid: 'test', entryCount: 1, updatedAtMs: 0 },
+    ]);
+    renderModal('alpha');
+    fireEvent.mouseDown(screen.getByRole('combobox'));
+    fireEvent.click(await screen.findByText('Test dictionary'));
+    await waitFor(() =>
+      expect(lookupRemoteDictionary).toHaveBeenCalledWith(
+        'alpha',
+        expect.objectContaining({ dictionarySlug: 'test' })
+      )
+    );
+  });
+
+  it('shows dictionary list errors before empty configuration hints', async () => {
+    vi.mocked(listRemoteDictionaries).mockRejectedValueOnce(new Error('list unavailable'));
+    renderModal('alpha');
+    await screen.findByText(/list unavailable/);
+    expect(screen.queryByText('No API dictionaries configured')).toBeNull();
   });
 
   it('does not auto-search the initial query when autoSearch is off', async () => {

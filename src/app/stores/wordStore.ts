@@ -20,8 +20,8 @@ interface WordState {
   knownNames: Set<string>;
   /** True once the DB-backed set has replaced the Phase-1 fallback seed. */
   hydrated: boolean;
-  markKnown: (lemma: string) => void;
-  markKnownName: (name: string) => void;
+  markKnown: (lemma: string) => Promise<void>;
+  markKnownName: (name: string) => Promise<void>;
   unmark: (lemma: string) => void;
   bulkUnmark: (lemmas: string[]) => void;
   setState: (lemma: string, state: VocabularyState) => void;
@@ -51,44 +51,21 @@ export const useWordStore = create<WordState>((set, get) => ({
   knownNames: initialNameSeed,
   hydrated: false,
   version: 0,
-  markKnown: (lemma) => {
+  markKnown: async (lemma) => {
     const key = lemma.toLowerCase();
-    const beforeKnown = new Set(get().known);
-    const beforeLearning = new Set(get().learning);
-    // Optimistic update; rollback if the manual persistence path fails.
-    set((s) => {
-      if (s.known.has(key) && !s.learning.has(key)) return s;
-      const known = new Set(s.known);
-      const learning = new Set(s.learning);
-      known.add(key);
-      learning.delete(key);
-      return { known, learning, version: s.version + 1 };
-    });
-    if (isTauri()) {
-      void markKnownIpc(key).catch((err) => {
-        console.error('[wordbrain] mark_known IPC failed', err);
-        set((s) => ({
-          known: beforeKnown,
-          learning: beforeLearning,
-          version: s.version + 1,
-        }));
-      });
-    }
+    if (isTauri()) await markKnownIpc(key);
+    get().setState(key, 'known');
   },
-  markKnownName: (name) => {
+  markKnownName: async (name) => {
     const key = normalizeNameKey(name);
     if (!key) return;
+    if (isTauri()) await markKnownNameIpc(key);
     set((s) => {
       if (s.knownNames.has(key)) return s;
       const next = new Set(s.knownNames);
       next.add(key);
       return { knownNames: next, version: s.version + 1 };
     });
-    if (isTauri()) {
-      void markKnownNameIpc(key).catch((err) => {
-        console.error('[wordbrain] mark_known_name IPC failed', err);
-      });
-    }
   },
   unmark: (lemma) => {
     const key = lemma.toLowerCase();

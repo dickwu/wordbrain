@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { App as AntApp, Alert, Button, Empty, Space } from 'antd';
+import { useWordStore } from '@/app/stores/wordStore';
 import { isTauri } from '@/app/lib/ipc';
 import type { ListWordsFilter, WordState } from '@/app/lib/words/types';
 import {
@@ -27,7 +28,7 @@ export function WordsView({ onSwitchToReader, onDrillLemma }: WordsViewProps) {
   const [stateFilter, setStateFilter] = useState<StateFilter>('all');
   const [sources, setSources] = useState<string[]>([]);
   const [searchPrefix, setSearchPrefix] = useState('');
-  const [selection, setSelection] = useState<Set<string>>(new Set());
+  const [selectedLemmas, setSelection] = useState<Set<string>>(new Set());
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const debouncedSearch = useDebouncedValue(searchPrefix, 300);
@@ -44,6 +45,17 @@ export function WordsView({ onSwitchToReader, onDrillLemma }: WordsViewProps) {
   }, [stateFilter, sources, debouncedSearch]);
 
   const { data: rows = [], isFetching, error } = useWordsQuery(filter);
+
+  // Only visible rows can be submitted, including during a refetch or prefix debounce.
+  const selection = useMemo(
+    () =>
+      new Set(
+        searchPrefix === debouncedSearch && selectedLemmas.size
+          ? rows.filter((row) => selectedLemmas.has(row.lemma)).map((row) => row.lemma)
+          : []
+      ),
+    [rows, selectedLemmas, searchPrefix, debouncedSearch]
+  );
 
   const unmarkMut = useUnmarkMutation();
   const bulkUnmarkMut = useBulkUnmarkMutation();
@@ -104,10 +116,19 @@ export function WordsView({ onSwitchToReader, onDrillLemma }: WordsViewProps) {
 
   const onAdd = async (lemma: string) => {
     try {
-      const already = rows.find((r) => r.lemma === lemma);
-      if (already) {
+      const words = useWordStore.getState();
+      if (words.isKnown(lemma)) {
         message.info('Already in your known words');
         return;
+      }
+      if (words.isLearning(lemma)) {
+        const confirmed = await modal.confirm({
+          title: `Mark "${lemma}" as known?`,
+          content:
+            'This word is currently in Learning. It will be marked as known from the manual list.',
+          okText: 'Mark known',
+        });
+        if (!confirmed) return;
       }
       await markKnownMut.mutateAsync({ lemma, source: 'manual_list' });
       message.success(`Added "${lemma}" to known words`);
@@ -190,7 +211,10 @@ export function WordsView({ onSwitchToReader, onDrillLemma }: WordsViewProps) {
           setSelection(new Set());
         }}
         search={searchPrefix}
-        onSearchChange={setSearchPrefix}
+        onSearchChange={(prefix) => {
+          setSearchPrefix(prefix);
+          setSelection(new Set());
+        }}
         onAdd={onAdd}
         selectionCount={selection.size}
         onBulkUnmark={requestBulkUnmark}

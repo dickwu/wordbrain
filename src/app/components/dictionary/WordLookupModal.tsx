@@ -1,5 +1,7 @@
 'use client';
 
+import { useQueryClient } from '@tanstack/react-query';
+import { refreshLearningCount } from '@/app/stores/learningStore';
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -110,6 +112,9 @@ export function WordLookupModal({
   onAddToLearning,
 }: WordLookupModalProps) {
   const { message } = AntApp.useApp();
+  const queryClient = useQueryClient();
+  const [marking, setMarking] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
   const contextualAddToLearning = useContext(LearningCaptureContext);
   const addToLearning = onAddToLearning ?? contextualAddToLearning;
   const [query, setQuery] = useState(initialQuery);
@@ -168,7 +173,7 @@ export function WordLookupModal({
         }
       })
       .catch((e) => {
-        if (!cancelled) setErr(String(e));
+        if (!cancelled) setListError(String(e));
       })
       .finally(() => {
         if (!cancelled) setLoadingDictionaries(false);
@@ -285,29 +290,36 @@ export function WordLookupModal({
     const trimmed = query.trim();
     if (!trimmed || trimmed === lastLookupRef.current) return;
     const handle = setTimeout(() => {
-      void runLookup();
+      if (trimmed !== lastLookupRef.current) void runLookup();
     }, AUTO_SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(handle);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, visible]);
+  }, [query, visible, selectedDictionarySlug]);
 
   const openSettings = () => {
     onClose();
     onOpenSettings?.();
   };
 
-  const markKnown = () => {
-    if (!actionLemma) return;
-    useWordStore.getState().markKnown(actionLemma);
-    message.success(`Marked "${surfaceLabel || actionLemma}" as known`);
-    onClose();
-  };
-
-  const markName = () => {
-    if (!actionLemma) return;
-    useWordStore.getState().markKnownName(actionLemma);
-    message.success(`Ignored name "${surfaceLabel || actionLemma}"`);
-    onClose();
+  const markWord = async (asName: boolean) => {
+    if (!actionLemma || marking) return;
+    setMarking(true);
+    try {
+      if (asName) {
+        await useWordStore.getState().markKnownName(actionLemma);
+        message.success(`Ignored name "${surfaceLabel}"`);
+      } else {
+        await useWordStore.getState().markKnown(actionLemma);
+        void queryClient.invalidateQueries({ queryKey: ['words'] });
+        void refreshLearningCount();
+        message.success(`Marked "${surfaceLabel}" as known`);
+      }
+      onClose();
+    } catch (error) {
+      message.error(`Could not save "${surfaceLabel}": ${error}`);
+    } finally {
+      setMarking(false);
+    }
   };
 
   const handleAddToSrs = async () => {
@@ -374,7 +386,7 @@ export function WordLookupModal({
   };
 
   const navigateLinkedEntry = (nextQuery: string, dictionarySlug?: string) => {
-    if (addingToSrs) return;
+    if (addingToSrs || marking) return;
     const trimmed = nextQuery.trim();
     if (!trimmed) return;
     void runLookup(trimmed, {
@@ -432,13 +444,17 @@ export function WordLookupModal({
             value={selectedDictionarySlug ?? 'all'}
             style={{ width: '100%' }}
             options={dictionaryOptions}
-            disabled={addingToSrs}
-            onChange={(value) => changeTarget(query, value === 'all' ? null : value)}
+            disabled={addingToSrs || marking}
+            onChange={(value) => {
+              const dictionarySlug = value === 'all' ? null : value;
+              if (query.trim()) void runLookup(query, { dictionarySlug });
+              else changeTarget(query, dictionarySlug);
+            }}
           />
           <Space.Compact style={{ width: '100%' }}>
             <Input
               value={query}
-              disabled={addingToSrs}
+              disabled={addingToSrs || marking}
               onChange={(e) => changeTarget(e.target.value, selectedDictionarySlug)}
               onPressEnter={() => void runLookup()}
               placeholder="Look up a word"
@@ -458,20 +474,24 @@ export function WordLookupModal({
 
         <Space wrap>
           {entryHistory.length > 0 && (
-            <Button icon={<ArrowLeftOutlined />} disabled={addingToSrs} onClick={goBack}>
+            <Button icon={<ArrowLeftOutlined />} disabled={addingToSrs || marking} onClick={goBack}>
               Back
             </Button>
           )}
           <Button
             type="primary"
             icon={<CheckOutlined />}
-            disabled={!actionLemma}
-            onClick={markKnown}
+            disabled={!actionLemma || marking || addingToSrs}
+            onClick={() => void markWord(false)}
           >
             Mark known
           </Button>
           {canIgnoreName && (
-            <Button icon={<UserOutlined />} onClick={markName}>
+            <Button
+              icon={<UserOutlined />}
+              disabled={marking || addingToSrs}
+              onClick={() => void markWord(true)}
+            >
               Ignore name
             </Button>
           )}
@@ -479,7 +499,7 @@ export function WordLookupModal({
             <Button
               icon={<PlusOutlined />}
               loading={addingToSrs}
-              disabled={!actionLemma}
+              disabled={!actionLemma || marking}
               onClick={handleAddToSrs}
             >
               {addToLearning ? 'Add to Learning' : 'Add to SRS'}
@@ -528,7 +548,7 @@ export function WordLookupModal({
           result={result}
           activeEntry={activeEntry}
           activeEntryIndex={activeEntryIndex}
-          err={err}
+          err={listError ?? err}
           onEntryChange={setActiveEntryIndex}
           onNavigateEntry={navigateLinkedEntry}
           onOpenSettings={onOpenSettings ? openSettings : undefined}
@@ -565,6 +585,7 @@ function DictionaryApiPane({
 }: DictionaryApiPaneProps) {
   if (loadingDictionaries) return <Spin size="small" />;
   if (dictionaries.length === 0) {
+    if (err) return <Alert type="warning" showIcon title={err} />;
     return (
       <Empty description="No API dictionaries configured">
         {onOpenSettings && (

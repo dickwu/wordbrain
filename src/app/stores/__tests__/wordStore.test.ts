@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { waitFor } from '@testing-library/react';
 
 const invokeMock = vi.fn();
 
@@ -30,7 +29,7 @@ describe('wordStore reader state', () => {
     expect(mod.getReaderTokenState('charlie', 'charlie')).toBe('unknown');
   });
 
-  it('rolls back an optimistic manual mark when mark_known IPC fails', async () => {
+  it('preserves concurrent changes and reports failed marks', async () => {
     (window as unknown as { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__ = {};
     invokeMock.mockRejectedValueOnce(new Error('boom'));
 
@@ -43,13 +42,13 @@ describe('wordStore reader state', () => {
       version: 0,
     });
 
-    mod.useWordStore.getState().markKnown('alpha');
-    expect(mod.useWordStore.getState().known.has('alpha')).toBe(true);
-    expect(mod.useWordStore.getState().learning.has('alpha')).toBe(false);
-
-    await waitFor(() => {
-      expect(mod.useWordStore.getState().known.has('alpha')).toBe(false);
-      expect(mod.useWordStore.getState().learning.has('alpha')).toBe(true);
-    });
+    const pending = mod.useWordStore.getState().markKnown('alpha');
+    mod.useWordStore.getState().setState('beta', 'known');
+    await expect(pending).rejects.toThrow('boom');
+    expect(mod.useWordStore.getState().known.has('beta')).toBe(true);
+    expect(mod.useWordStore.getState().learning.has('alpha')).toBe(true);
+    invokeMock.mockRejectedValueOnce(new Error('failed name'));
+    await expect(mod.useWordStore.getState().markKnownName('Alice')).rejects.toThrow('failed name');
+    expect(mod.useWordStore.getState().knownNames.has('alice')).toBe(false);
   });
 });
