@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { Alert, Empty, Input, Radio } from 'antd';
 import { Icons } from '@/app/components/shell/Icons';
 import type { LearningPromptSnapshot } from '@/app/lib/learning';
@@ -206,7 +206,8 @@ function DailyReviewSession({
     return () => window.clearTimeout(id);
   }, [nextReadyAt, nowMs]);
 
-  useEffect(() => {
+  // Reset before the new question can receive its first keystroke or reveal.
+  useLayoutEffect(() => {
     setSelectedId(current?.item_id ?? null);
     setLocalReveal(false);
     setAnswerText('');
