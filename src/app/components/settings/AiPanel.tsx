@@ -144,7 +144,7 @@ export function AiPanel() {
       void setAiModel('openai', nextModel.id).catch((err) =>
         message.error(`Could not save AI preference: ${err}`)
       );
-  }, [aiProvider, aiModel, codexModels, setAiModel]);
+  }, [aiProvider, aiModel, codexModels, setAiModel, message]);
 
   const onSaveKey = async (provider: string, value: string) => {
     setKeyBusy(provider);
@@ -319,7 +319,8 @@ export function AiPanel() {
           <Space orientation="vertical" size={2}>
             <Text strong>Default API model</Text>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              Used by API-backed provider integrations.
+              Saved for API integrations. Story and Writing use the local CLI regardless of this
+              choice.
             </Text>
           </Space>
           <Space.Compact>

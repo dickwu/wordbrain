@@ -185,6 +185,9 @@ describe('AiPanel', () => {
 
     await waitFor(() => {
       expect(listCodexModelsFromAuth).toHaveBeenCalled();
+      expect(
+        screen.getByText(/Story and Writing use the local CLI regardless of this choice/)
+      ).toBeDefined();
       expect(screen.getByText('1 Codex models loaded')).toBeDefined();
       expect(screen.getByText('codex-auth-token')).toBeDefined();
     });
