@@ -498,8 +498,7 @@ pub async fn record_material_close(
     record_material_close_on_conn(&conn, material_id, threshold).await
 }
 
-/// Reverse a previous auto-exposure graduation (best effort). Used by the
-/// toast's "undo" action.
+/// Legacy clients may reverse a historical auto-exposure graduation.
 pub async fn undo_graduation_on_conn(
     conn: &Connection,
     lemmas_to_unknown: &[String],

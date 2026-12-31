@@ -107,3 +107,34 @@ it('offers a way back to temporary edits after opening a saved article', async (
   expect(restore).toHaveBeenCalledWith('Scratch text');
   expect(Object.keys(localStorage).some((key) => key.includes('Scratch text'))).toBe(false);
 });
+
+it('reports one selected reader lemma and clears it for phrases, outside text and unmount', async () => {
+  const selected = vi.fn();
+  const pane = render(
+    <>
+      <div>Outside</div>
+      <ReaderPane initialContent="running, fast." onSelectionLemma={selected} />
+    </>
+  );
+  const editor = await getEditor();
+  function select(node: Node) {
+    const selection = window.getSelection()!;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    if (node === word) range.setEnd(word, 7);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    fireEvent(document, new Event('selectionchange'));
+  }
+  const word = document.createTreeWalker(editor.view.dom, NodeFilter.SHOW_TEXT).nextNode()!;
+  select(word);
+  expect(selected).toHaveBeenLastCalledWith('run');
+  select(editor.view.dom);
+  expect(selected).toHaveBeenLastCalledWith(null);
+  select(word);
+  select(screen.getByText('Outside'));
+  expect(selected).toHaveBeenLastCalledWith(null);
+  select(word);
+  pane.unmount();
+  expect(selected).toHaveBeenLastCalledWith(null);
+});

@@ -12,13 +12,14 @@ import {
 } from './WordHighlightExtension';
 import { useWordStore, getReaderTokenState } from '@/app/stores/wordStore';
 import { recoveryStorageKey } from '@/app/lib/recovery-storage';
-import { lemmatize } from '@/app/lib/tokenizer';
+import { lemmatize, tokenize } from '@/app/lib/tokenizer';
 import { WordLookupModal, normalizeLookupQuery } from '@/app/components/dictionary/WordLookupModal';
 
 interface ReaderPaneProps {
   initialContent?: string;
   materialId?: number | null;
   onRead?: (id: number) => void;
+  onSelectionLemma?: (lemma: string | null) => void;
   onRestoreScratch?: (source: string) => void;
   onSaveCopy?: (text: string, doc: JSONContent) => Promise<boolean>;
   placeholder?: string;
@@ -77,6 +78,7 @@ function ReaderDocument({
   draftKey: key,
   materialId,
   onRead,
+  onSelectionLemma,
   onSaveCopy,
   initialContent = '',
   placeholder = 'Paste or type English text here — unknown words will be highlighted as you go.',
@@ -126,6 +128,30 @@ function ReaderDocument({
       storeDraft(instance.getJSON());
     },
   });
+
+  useEffect(() => {
+    if (!editor || !onSelectionLemma) return;
+    const surface = editor.view.dom;
+    const updateSelection = () => {
+      const selection = window.getSelection();
+      if (
+        !selection ||
+        selection.isCollapsed ||
+        !surface.contains(selection.anchorNode) ||
+        !surface.contains(selection.focusNode)
+      ) {
+        onSelectionLemma(null);
+        return;
+      }
+      const tokens = tokenize(selection.toString());
+      onSelectionLemma(tokens.length === 1 ? tokens[0].lemma : null);
+    };
+    document.addEventListener('selectionchange', updateSelection);
+    return () => {
+      document.removeEventListener('selectionchange', updateSelection);
+      onSelectionLemma(null);
+    };
+  }, [editor, onSelectionLemma]);
 
   // Record on display, while IPC is still available. Imports which never
   // mount Reader do not count. React's effect replay must not double-count.

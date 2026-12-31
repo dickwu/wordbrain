@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { List, Button, Drawer, Progress, Space, Tag, Typography } from 'antd';
 import { BookOutlined, ReadOutlined } from '@ant-design/icons';
 import { isKnownNameToken, getReaderTokenState, useWordStore } from '@/app/stores/wordStore';
@@ -17,9 +17,6 @@ interface EpubChapterPickerProps {
   chapters?: EpubChapter[] | null;
   /** Previously-saved chapters read back from SQLite. */
   savedChapters?: MaterialSummary[] | null;
-  /** Bumped when the caller wants unknown% re-computed (e.g. after marking
-   * new words known in another view). */
-  version?: number;
   onClose: () => void;
   /** Fired when the user clicks a chapter; receives the 0-based chapter index
    * into whichever list (`chapters` or `savedChapters`) is active. */
@@ -37,7 +34,6 @@ export function EpubChapterPicker({
   bookTitle,
   chapters,
   savedChapters,
-  version = 0,
   onClose,
   onOpenChapter,
 }: EpubChapterPickerProps) {
@@ -65,9 +61,8 @@ export function EpubChapterPicker({
       }));
     }
     return [];
-    // `knownVersion` and `version` intentionally in deps: re-derive unknown%
-    // whenever the caller bumps version or the known-set changes.
-  }, [chapters, savedChapters, knownVersion, version]);
+    // Token state is read from the store inside chapterUnknownRatio.
+  }, [chapters, savedChapters, knownVersion]);
 
   return (
     <Drawer
@@ -171,12 +166,4 @@ export function chapterUnknownRatio(raw: string): number {
   }
   if (seen.size === 0) return 0;
   return unknown / seen.size;
-}
-
-/** Minimal hook: re-run an expensive picker computation whenever the caller
- * bumps `deps`. Kept exported so page.tsx can force a refresh after saving
- * freshly-imported chapters to the DB. */
-export function useChapterPickerRefresh() {
-  const [n, setN] = useState(0);
-  return { version: n, bump: () => setN((v) => v + 1) };
 }

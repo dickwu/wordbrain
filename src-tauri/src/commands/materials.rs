@@ -10,8 +10,7 @@ use crate::db::materials::{
 };
 use crate::parsers::epub::EpubReport;
 
-/// Default `auto_exposure_threshold` — five closes before `unknown → learning`.
-/// Overridable via `settings` key `auto_exposure_threshold`.
+/// Legacy response field. Reading records exposure only and never changes word state.
 const DEFAULT_AUTO_EXPOSURE_THRESHOLD: i64 = 5;
 
 #[tauri::command]
@@ -70,12 +69,13 @@ pub async fn record_material_close(
     material_id: i64,
     threshold: Option<i64>,
 ) -> Result<MaterialCloseOutcome, String> {
-    let thr = threshold.unwrap_or_else(load_threshold_blocking_default);
+    let thr = threshold.unwrap_or(DEFAULT_AUTO_EXPOSURE_THRESHOLD);
     db::materials::record_material_close(material_id, thr)
         .await
         .map_err(|e| format!("record_material_close: {e}"))
 }
 
+/// Retained for old clients reversing a historical auto_exposure classification.
 #[tauri::command]
 pub async fn undo_auto_exposure(
     to_unknown: Vec<String>,
@@ -96,10 +96,4 @@ pub async fn recommend_next(
     db::materials::recommend_next(target, limit)
         .await
         .map_err(|e| format!("recommend_next: {e}"))
-}
-
-/// Synchronous fallback if we cannot reach the settings table. Keeps the
-/// default surface rigid when storage is broken.
-fn load_threshold_blocking_default() -> i64 {
-    DEFAULT_AUTO_EXPOSURE_THRESHOLD
 }
