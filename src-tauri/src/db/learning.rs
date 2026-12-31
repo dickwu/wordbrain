@@ -383,27 +383,37 @@ pub async fn resume_active_session_on_conn(
     }
     drop(rows);
     for mut session in candidates {
-        if release_expired_items(conn, &mut session.items, now_ms).await? {
-            persist_session_items(conn, &session.session_id, &session.items, now_ms).await?;
-            session.updated_at = now_ms;
-            (
-                session.due_total,
-                session.due_remaining,
-                session.budget_task_count,
-                session.completed_budget_count,
-            ) = session_counters(&session.items);
-        }
-        // Old clients left empty and exhausted sessions active. An explicit
-        // reload may show their result, but never offer them for continuation.
-        if !has_unfinished_items(&session.items) {
-            if session_id.is_none() {
-                continue;
-            }
-            session.status = "completed".into();
+        refresh_session(conn, &mut session, now_ms).await?;
+        if session_id.is_none() && session.status == "completed" {
+            continue;
         }
         return Ok(Some(session));
     }
     Ok(None)
+}
+
+async fn refresh_session(
+    conn: &Connection,
+    session: &mut LearningSessionPlan,
+    now_ms: i64,
+) -> DbResult<()> {
+    let changed = release_expired_items(conn, &mut session.items, now_ms).await?;
+    // Older clients left empty and exhausted sessions active.
+    let finished = !has_unfinished_items(&session.items);
+    if changed || (finished && session.status != "completed") {
+        persist_session_items(conn, &session.session_id, &session.items, now_ms).await?;
+        session.updated_at = now_ms;
+        (
+            session.due_total,
+            session.due_remaining,
+            session.budget_task_count,
+            session.completed_budget_count,
+        ) = session_counters(&session.items);
+        if finished {
+            session.status = "completed".into();
+        }
+    }
+    Ok(())
 }
 
 async fn release_expired_items(
@@ -933,7 +943,10 @@ pub async fn record_session_item_event_on_conn(
             }
             _ => return Err("invalid session event".into()),
         }
-        let session = load_session_on_conn(conn, &input.session_id).await?;
+        let mut session = load_session_on_conn(conn, &input.session_id).await?.ok_or("learning session not found")?;
+        if input.event == "resume" {
+            refresh_session(conn, &mut session, input.occurred_at).await?;
+        }
         let response = serde_json::json!({
             "status": "recorded",
             "session": session,
@@ -3615,6 +3628,32 @@ mod tests {
                 .status,
             "completed"
         );
+    }
+
+    #[tokio::test]
+    async fn unpausing_restores_a_sibling_that_expired_while_paused() {
+        let conn = setup().await;
+        let word_id = seed_card(&conn, 1).await;
+        let mut session = review_session(word_id, 1, "buried");
+        session.status = "paused".into();
+        session.items[0]["buried_until"] = 1_700_000_020_000_i64.into();
+        start_session_on_conn(&conn, &session).await.unwrap();
+        let resumed = record_session_item_event_on_conn(
+            &conn,
+            &SessionItemEventInput {
+                operation_id: "resume-buried".into(),
+                input_fingerprint: "resume".into(),
+                session_id: session.session_id,
+                item_id: "__session__".into(),
+                event: "resume".into(),
+                occurred_at: 1_700_000_020_000,
+            },
+        )
+        .await
+        .unwrap()
+        .session
+        .unwrap();
+        assert_eq!(resumed.items[0]["status"], "pending");
     }
 
     #[tokio::test]
