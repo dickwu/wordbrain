@@ -405,13 +405,26 @@ async fn fetch_remote_dictionaries(
 async fn fetch_remote_dictionaries_resolved(
     resolved: &DictionaryApiResolved,
 ) -> Result<Vec<RemoteDictionary>, String> {
-    let url = format!("{}/api/v1/dictionaries", resolved.server_url);
-    let response: RemoteDictionaryListResponse = dictionary_api_http_client()?
-        .get(url)
-        .bearer_auth(&resolved.api_key)
+    let response = dictionary_list_request(resolved)?
         .send()
         .await
-        .map_err(|e| format!("dictionary API list request: {e}"))?
+        .map_err(|e| format!("dictionary API list request: {e}"))?;
+    decode_dictionary_list(response).await
+}
+
+fn dictionary_list_request(
+    resolved: &DictionaryApiResolved,
+) -> Result<reqwest::RequestBuilder, String> {
+    let url = format!("{}/api/v1/dictionaries", resolved.server_url);
+    Ok(dictionary_api_http_client()?
+        .get(url)
+        .bearer_auth(&resolved.api_key))
+}
+
+async fn decode_dictionary_list(
+    response: reqwest::Response,
+) -> Result<Vec<RemoteDictionary>, String> {
+    let response: RemoteDictionaryListResponse = response
         .error_for_status()
         .map_err(|e| format!("dictionary API list failed: {e}"))?
         .json()
@@ -492,35 +505,65 @@ mod tests {
 
     #[tokio::test]
     async fn dictionary_api_client_lists_dictionaries_with_bearer_token() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap();
-            let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
-            assert!(request.starts_with("get /api/v1/dictionaries "));
-            assert!(request.contains("\r\nauthorization: bearer test-key\r\n"));
+        const BODY: &str = r#"{"dictionaries":[{"slug":"oald","name":"Oxford","index_uid":"dict_oald","entry_count":12,"updated_at_ms":34}]}"#;
+        let dictionaries = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => {
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap();
+                    let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                    assert!(request.starts_with("get /api/v1/dictionaries "));
+                    assert!(request.contains("\r\nauthorization: bearer test-key\r\n"));
 
-            let body = r#"{"dictionaries":[{"slug":"oald","name":"Oxford","index_uid":"dict_oald","entry_count":12,"updated_at_ms":34}]}"#;
-            let response = format!(
+                    let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                body.len(),
-                body
+                BODY.len(),
+                BODY
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
-        });
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                });
 
-        let resolved = DictionaryApiResolved {
-            server_url: format!("http://{addr}"),
-            api_key: "test-key".to_string(),
+                let resolved = DictionaryApiResolved {
+                    server_url: format!("http://{addr}"),
+                    api_key: "test-key".to_string(),
+                };
+                let dictionaries = fetch_remote_dictionaries_resolved(&resolved).await.unwrap();
+
+                server.await.unwrap();
+                dictionaries
+            }
+            // Sandboxed runners may forbid even loopback. Exercise the same
+            // request construction and response decoder without a listening socket.
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                let resolved = DictionaryApiResolved {
+                    server_url: "https://dictionary.test".into(),
+                    api_key: "test-key".into(),
+                };
+                let request = super::dictionary_list_request(&resolved)
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                assert_eq!(request.method(), reqwest::Method::GET);
+                assert_eq!(
+                    request.url().as_str(),
+                    "https://dictionary.test/api/v1/dictionaries"
+                );
+                assert_eq!(request.headers()["authorization"], "Bearer test-key");
+                let response = tauri::http::Response::builder()
+                    .header("content-type", "application/json")
+                    .body(BODY)
+                    .unwrap();
+                super::decode_dictionary_list(response.into())
+                    .await
+                    .unwrap()
+            }
+            Err(err) => panic!("bind dictionary test server: {err}"),
         };
-        let dictionaries = fetch_remote_dictionaries_resolved(&resolved).await.unwrap();
-
         assert_eq!(dictionaries.len(), 1);
         assert_eq!(dictionaries[0].slug, "oald");
         assert_eq!(dictionaries[0].index_uid, "dict_oald");
         assert_eq!(dictionaries[0].entry_count, 12);
-        server.await.unwrap();
     }
 }
