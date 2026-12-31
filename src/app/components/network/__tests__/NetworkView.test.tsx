@@ -3,9 +3,10 @@ import { render, screen } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import { NetworkView } from '../NetworkView';
 
+const listMaterials = vi.hoisted(() => vi.fn(async () => []));
 vi.mock('@/app/lib/ipc', () => ({
   isTauri: () => true,
-  listMaterials: async () => [],
+  listMaterials,
   buildNetwork: async () => ({
     nodes: [{ id: 1, state: 'learning', degree: 0, material_ids: [] }],
     edges: [],
@@ -36,4 +37,5 @@ it('reporting layout duration does not schedule a second layout', async () => {
   render(<NetworkView />);
   await screen.findByText('42 ms');
   expect(layouts).toHaveBeenCalledTimes(1);
+  expect(listMaterials).toHaveBeenCalledWith(true); // include chapter ids for the material filter
 });

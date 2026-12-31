@@ -301,3 +301,29 @@ async fn cluster_for_word_returns_none_for_missing_lemma() {
         .unwrap();
     assert!(got.is_none());
 }
+
+#[tokio::test]
+async fn cluster_excludes_even_truncated_direct_neighbours_before_limiting_hop_two() {
+    let dir = TempDir::new().unwrap();
+    let conn = open(&dir.path().join("wb.db")).await;
+    schema::apply(&conn).await.unwrap();
+    for (title, words) in [
+        ("one", vec!["anchor", "alpha", "beta", "delta", "gamma"]),
+        ("two", vec!["alpha", "zulu"]),
+    ] {
+        let tokens = words.iter().map(|word| token(word, 0, title)).collect();
+        materials::save_material_on_conn(&conn, &mk_input(title, &words.join(" "), tokens))
+            .await
+            .unwrap();
+    }
+    let cluster = network::cluster_for_word_on_conn(&conn, "anchor", 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let hops: Vec<_> = cluster
+        .neighbours
+        .iter()
+        .map(|n| (n.lemma.as_str(), n.hop))
+        .collect();
+    assert_eq!(hops, [("alpha", 1), ("zulu", 2)]);
+}

@@ -323,11 +323,8 @@ pub async fn cluster_for_word_on_conn(
     //    or the anchor. We use the same id-literal trick as build_network so
     //    the IN filter is explicit. Skip this pass if 1-hop was empty.
     if !one_hop_ids.is_empty() {
-        let already: std::collections::HashSet<i64> = one_hop_ids
-            .iter()
-            .copied()
-            .chain(std::iter::once(anchor_id))
-            .collect();
+        // Direct neighbours beyond the display limit still share an anchor
+        // material. Exclude them (and the anchor) before ranking hop two.
         let id_list = one_hop_ids
             .iter()
             .map(i64::to_string)
@@ -340,19 +337,16 @@ pub async fn cluster_for_word_on_conn(
                JOIN word_materials wm2 ON wm2.material_id = wm1.material_id \
                JOIN words w ON w.id = wm2.word_id \
               WHERE wm1.word_id IN ({id_list}) \
-                AND wm2.word_id <> wm1.word_id \
+                AND wm2.word_id NOT IN ( \
+                    SELECT direct.word_id FROM word_materials anchor \
+                    JOIN word_materials direct ON direct.material_id = anchor.material_id \
+                    WHERE anchor.word_id = ?2) \
               GROUP BY w.id, w.lemma, w.state, w.exposure_count \
               ORDER BY shared DESC, w.exposure_count DESC, w.lemma ASC \
               LIMIT ?1"
         );
-        let mut rows = conn
-            .query(&sql, turso::params![max.saturating_mul(4)])
-            .await?;
+        let mut rows = conn.query(&sql, turso::params![max, anchor_id]).await?;
         while let Some(row) = rows.next().await? {
-            let id: i64 = row.get(0)?;
-            if already.contains(&id) {
-                continue;
-            }
             let lemma: String = row.get(1)?;
             let state: String = row.get(2)?;
             let exposure_count: i64 = row.get(3)?;
@@ -363,9 +357,6 @@ pub async fn cluster_for_word_on_conn(
                 hop: 2,
                 shared_materials: Vec::new(),
             });
-            if neighbours.iter().filter(|n| n.hop == 2).count() as i64 >= max {
-                break;
-            }
         }
     }
 
