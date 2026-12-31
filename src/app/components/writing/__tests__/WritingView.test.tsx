@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { Editor } from '@tiptap/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { App as AntApp, ConfigProvider } from 'antd';
 import type { SubmitWritingInput } from '@/app/lib/ipc';
 
@@ -62,7 +63,87 @@ async function renderWriting() {
   );
 }
 
+async function activeEditor(lemma: string) {
+  return waitFor(() => {
+    const node = document.querySelector('.ProseMirror') as HTMLElement & { editor: Editor };
+    expect(node?.textContent).toContain(lemma);
+    return node.editor;
+  });
+}
+
+const words = ['trepidation', 'brilliant'].map((lemma, i) => ({
+  id: i + 1,
+  lemma,
+  usageCount: 0,
+  level: 0,
+  firstSeenAt: 0,
+  state: 'learning',
+}));
+
 describe('WritingView', () => {
+  it('routes delayed feedback to its original word without replacing another draft', async () => {
+    let finish!: () => void;
+    invokeMock.mockImplementation(
+      async (cmd: string, { input } = {} as { input: SubmitWritingInput }) => {
+        if (cmd === 'recent_practice_words') return words;
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        return {
+          ...input,
+          status: 'completed',
+          corrected_text: 'A corrected sentence.',
+          new_usage_count: 1,
+          diff_spans: [],
+          usage_verdict: 'correct',
+        };
+      }
+    );
+    await renderWriting();
+    await activeEditor('trepidation');
+    fireEvent.click(screen.getByText('Submit for grading'));
+    fireEvent.click(screen.getByText('Next word'));
+    const editor = await activeEditor('brilliant');
+    act(() => {
+      editor.commands.setContent('A brilliant draft.');
+    });
+    await act(async () => finish());
+    expect(screen.queryByText('Keep mine')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /trepidation/ }));
+    fireEvent.click(await screen.findByText('Keep mine'));
+    fireEvent.click(screen.getByText('Next word'));
+    await activeEditor('A brilliant draft.');
+  });
+
+  it('rejects oversized UTF-8 before freezing and submits the edited sentence', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'recent_practice_words') return words;
+      throw new Error('database offline');
+    });
+    await renderWriting();
+    const editor = await activeEditor('trepidation');
+    act(() => {
+      editor.commands.setContent('界'.repeat(1334));
+    });
+    fireEvent.click(screen.getByText('Submit for grading'));
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'submit_writing')).toHaveLength(0);
+    act(() => {
+      editor.commands.setContent('界'.repeat(1333) + '!');
+    });
+    fireEvent.click(screen.getByText('Submit for grading'));
+    await screen.findByText('Retry feedback');
+    expect(screen.queryByText('Saved awaiting feedback')).toBeNull();
+    act(() => {
+      editor.commands.setContent('A shorter sentence.');
+    });
+    fireEvent.click(screen.getByText('Submit for grading'));
+    const inputs = invokeMock.mock.calls
+      .filter(([cmd]) => cmd === 'submit_writing')
+      .map(([, arg]) => arg.input);
+    expect(inputs[1].raw_text).toBe('A shorter sentence.');
+    expect(inputs[1].operation_id).not.toBe(inputs[0].operation_id);
+  });
+
   it('lists practice words from the IPC and shows practice evidence counts', async () => {
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'recent_practice_words') {
@@ -192,7 +273,7 @@ describe('WritingView', () => {
         };
         expect(input.raw_text).toContain('meticulous');
         if (submitCount === 1) {
-          throw new Error('AI runner unavailable after saving usage');
+          return { ...input, material_id: 91, status: 'pending_feedback', new_usage_count: 1 };
         }
         return {
           operation_id: input.operation_id,
@@ -260,7 +341,7 @@ describe('WritingView', () => {
         expect(input.attempt_id).toMatch(/^writing-attempt-/);
         expect(input.raw_text).toContain('resolute');
         if (submitCount === 1) {
-          throw new Error('AI runner unavailable');
+          return { ...input, material_id: 70, status: 'pending_feedback', new_usage_count: 4 };
         }
         return {
           operation_id: input.operation_id,

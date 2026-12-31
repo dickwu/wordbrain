@@ -76,7 +76,7 @@ pub async fn submit_writing(input: SubmitWritingInput) -> Result<WritingFeedback
         return Err("raw_text must not be empty".to_string());
     }
     if raw_text.len() > 4_000 {
-        return Err("raw_text too long (cap 4000 chars)".to_string());
+        return Err("raw_text too long (cap 4000 UTF-8 bytes)".to_string());
     }
 
     // 1. Resolve the target word.
@@ -178,12 +178,37 @@ pub async fn submit_writing(input: SubmitWritingInput) -> Result<WritingFeedback
         return Ok(feedback);
     }
 
+    // Only a committed submission can be reported as awaiting feedback.
+    // Preserve its IDs so a retry reuses the original attempt and usage.
+    match grade_submission(&started, &target_lemma, &raw_text, &input_fingerprint).await {
+        Ok(feedback) => Ok(feedback),
+        Err(error) => Ok(WritingFeedback {
+            material_id: started.material_id,
+            operation_id: started.operation_id,
+            attempt_id: started.attempt_id,
+            new_usage_count: started.new_usage_count,
+            status: "pending_feedback".into(),
+            corrected_text: raw_text,
+            usage_verdict: "ambiguous".into(),
+            usage_explanation: error,
+            diff_spans: vec![],
+            synonym_spans: vec![],
+        }),
+    }
+}
+
+async fn grade_submission(
+    started: &db::writing::WritingSubmissionStart,
+    target_lemma: &str,
+    raw_text: &str,
+    input_fingerprint: &str,
+) -> Result<WritingFeedback, String> {
     // 4. Compose + invoke the AI chain outside the DB transaction.
     let known_owned = db::writing::top_known_by_freq(KNOWN_LIST_CAP)
         .await
         .map_err(|e| format!("top_known_by_freq: {e}"))?;
     let known_refs: Vec<&str> = known_owned.iter().map(|s| s.as_str()).collect();
-    let prompt = ai::prompts::writing_grade::build(&target_lemma, &raw_text, &known_refs);
+    let prompt = ai::prompts::writing_grade::build(target_lemma, raw_text, &known_refs);
     let schema = ai::prompts::writing_grade::schema();
     let outcome = ai::ai_call(&prompt, Some(&schema))
         .await
@@ -229,7 +254,7 @@ pub async fn submit_writing(input: SubmitWritingInput) -> Result<WritingFeedback
 
     db::writing::complete_writing_feedback(
         &started.operation_id,
-        &input_fingerprint,
+        input_fingerprint,
         started.material_id,
         &started.attempt_id,
         &feedback,

@@ -65,7 +65,6 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
   const [feedback, setFeedback] = useState<WritingFeedbackIpc | null>(null);
   const [pendingSubmission, setPendingSubmission] = useState<FrozenWritingSubmission | null>(null);
   const [wordLookup, setWordLookup] = useState<WordHighlightClickPayload | null>(null);
-  const editorRef = useRef<Editor | null>(null);
   const activeWordRef = useRef<RecentWordIpc | null>(null);
   const version = useWordStore((s) => s.version);
 
@@ -126,10 +125,6 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
     },
   });
 
-  useEffect(() => {
-    editorRef.current = editor;
-  }, [editor]);
-
   // Whenever active word IDENTITY changes, seed the editor with `"{word}: "`
   // and focus the cursor at the end so the user can type immediately. Keying
   // off `activeWord.id` keeps a `recent` refetch (which produces a new row
@@ -140,18 +135,19 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
     if (!editor || activeWordId === null) return;
     const saved = readWritingDraft(activeWordId);
     const seed = `${activeWordLemma}: `;
-    const restoredJson = saved?.pending?.tiptapJson ?? saved?.tiptapJson;
-    const restoredText = saved?.pending?.rawText ?? saved?.rawText ?? seed;
-    setEditorContent(editor, restoredJson, restoredText);
+    setEditorContent(editor, saved?.tiptapJson, saved?.rawText ?? seed);
     editor.commands.focus('end');
-    setPendingSubmission(saved?.pending ?? null);
-    if (saved?.feedback) {
-      setFeedback(saved.feedback);
-    } else if (saved?.pending && activeWord) {
-      setFeedback(makePendingWritingFeedback(activeWord, saved.pending));
-    } else {
-      setFeedback(null);
-    }
+    // Older builds could freeze a rejected, oversized submission or leave
+    // an earlier submission attached to a newer edit.
+    const pending = saved?.pending;
+    const valid = pending && pending.tiptapJson === saved.tiptapJson && !tooLong(pending.rawText);
+    setPendingSubmission(valid ? pending : null);
+    setFeedback(
+      saved?.feedback?.status === 'completed' ||
+        (valid && saved?.feedback && saved.feedback.material_id > 0)
+        ? saved.feedback
+        : null
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor, activeWordId]);
 
@@ -160,15 +156,16 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
     const persist = () => {
       const word = activeWordRef.current;
       if (!word) return;
-      const existing = readWritingDraft(word.id);
+      // An edit starts a new draft. Only unchanged submissions can retry
+      // their original operation or accept its rewrite.
+      setPendingSubmission(null);
+      setFeedback(null);
       writeWritingDraft(word.id, {
         wordId: word.id,
         lemma: word.lemma,
         rawText: editor.getText(),
         tiptapJson: JSON.stringify(editor.getJSON()),
         updatedAt: Date.now(),
-        pending: existing?.pending ?? null,
-        feedback: existing?.feedback ?? null,
       });
     };
     editor.on('update', persist);
@@ -197,6 +194,10 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
       message.warning('Write at least one full sentence first.');
       return;
     }
+    if (tooLong(raw)) {
+      message.warning('Shorten your sentence to 4,000 UTF-8 bytes or fewer.');
+      return;
+    }
     const draft: WritingDraftState = {
       wordId: activeWord.id,
       lemma: activeWord.lemma,
@@ -204,7 +205,7 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
       tiptapJson: frozen.tiptapJson,
       updatedAt: Date.now(),
       pending: frozen,
-      feedback: makePendingWritingFeedback(activeWord, frozen),
+      feedback: feedback?.operation_id === frozen.operationId ? feedback : null,
     };
     writeWritingDraft(activeWord.id, draft);
     setPendingSubmission(frozen);
@@ -248,14 +249,23 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
         operation_id: frozen.operationId,
         attempt_id: frozen.attemptId,
       });
-      setPendingSubmission(out.status === 'pending_feedback' ? frozen : null);
-      setFeedback(out);
-      writeWritingDraft(activeWord.id, {
-        ...draft,
-        pending: out.status === 'pending_feedback' ? frozen : null,
-        feedback: out,
-        updatedAt: Date.now(),
-      });
+      if (out.operation_id !== frozen.operationId || out.attempt_id !== frozen.attemptId) {
+        throw new Error('Feedback does not match this submission.');
+      }
+      const saved = readWritingDraft(activeWord.id);
+      if (saved?.pending?.operationId === frozen.operationId) {
+        const pending = out.status === 'pending_feedback' ? frozen : null;
+        writeWritingDraft(activeWord.id, {
+          ...saved,
+          pending,
+          feedback: out,
+          updatedAt: Date.now(),
+        });
+        if (activeWordRef.current?.id === activeWord.id) {
+          setPendingSubmission(pending);
+          setFeedback(out);
+        }
+      }
       if (out.status === 'completed') {
         const confirmedUsageCount = Math.max(activeWord.usageCount, out.new_usage_count);
         useUsageStore.getState().setUsage(activeWord.id, confirmedUsageCount);
@@ -272,35 +282,28 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
         );
       }
     } catch (err) {
-      message.error(`Writing submit failed: ${err}`);
-      setPendingSubmission(frozen);
-      const pending = makePendingWritingFeedback(activeWord, frozen);
-      setFeedback(pending);
-      writeWritingDraft(activeWord.id, {
-        ...draft,
-        pending: frozen,
-        feedback: pending,
-        updatedAt: Date.now(),
-      });
+      message.error(`Writing submit failed for ${activeWord.lemma}: ${err}`);
     } finally {
       setSubmitting(false);
     }
-  }, [editor, activeWord, pendingSubmission, message]);
+  }, [editor, activeWord, pendingSubmission, feedback, message]);
 
-  const onAcceptRewrite = useCallback(() => {
-    if (!editor || !feedback || feedback.status !== 'completed') return;
-    editor.commands.setContent(feedback.corrected_text, { emitUpdate: true });
-    editor.commands.focus('end');
-    if (activeWord) clearWritingDraft(activeWord.id);
+  const finishFeedback = (accept: boolean) => {
+    if (!editor || !activeWord || feedback?.status !== 'completed') return;
+    const saved = readWritingDraft(activeWord.id);
+    if (
+      saved?.feedback?.operation_id !== feedback.operation_id ||
+      saved.tiptapJson !== JSON.stringify(editor.getJSON())
+    )
+      return;
+    if (accept) {
+      editor.commands.setContent(feedback.corrected_text, { emitUpdate: false });
+      editor.commands.focus('end');
+    }
+    clearWritingDraft(activeWord.id);
     setPendingSubmission(null);
     setFeedback(null);
-  }, [editor, feedback, activeWord]);
-
-  const onKeepMine = useCallback(() => {
-    if (activeWord && feedback?.status === 'completed') clearWritingDraft(activeWord.id);
-    setPendingSubmission(null);
-    setFeedback(null);
-  }, [activeWord, feedback]);
+  };
 
   const openSelectedWord = () => {
     const surface = window.getSelection?.()?.toString().trim() ?? '';
@@ -424,20 +427,29 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
                   Next word
                 </Button>
               </Space>
+              {pendingSubmission && !feedback && !submitting && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  style={{ marginTop: 12 }}
+                  title="Submission not confirmed"
+                  description="Your draft is saved locally. Retry unchanged or edit to start a new submission."
+                />
+              )}
               {feedback?.status === 'pending_feedback' && (
                 <Alert
                   type="warning"
                   showIcon
                   style={{ marginTop: 12 }}
                   title="Saved awaiting feedback"
-                  description="Your original sentence is saved. Retry when feedback is available."
+                  description="Your original sentence is saved. Retry unchanged or edit to start a new submission."
                 />
               )}
               {feedback?.status === 'completed' && (
                 <WritingFeedbackPanel
                   feedback={feedback}
-                  onAcceptRewrite={onAcceptRewrite}
-                  onKeepMine={onKeepMine}
+                  onAcceptRewrite={() => finishFeedback(true)}
+                  onKeepMine={() => finishFeedback(false)}
                 />
               )}
             </>
@@ -450,22 +462,8 @@ export function WritingView({ windowDays = WINDOW_DAYS_DEFAULT }: WritingViewPro
   );
 }
 
-function makePendingWritingFeedback(
-  activeWord: RecentWordIpc,
-  submission: FrozenWritingSubmission
-): WritingFeedbackIpc {
-  return {
-    operation_id: submission.operationId,
-    attempt_id: submission.attemptId,
-    status: 'pending_feedback',
-    material_id: -1,
-    corrected_text: submission.rawText,
-    diff_spans: [],
-    usage_verdict: 'ambiguous',
-    usage_explanation: 'Saved awaiting feedback. Retry when the AI runner is available.',
-    synonym_spans: [],
-    new_usage_count: activeWord.usageCount,
-  };
+function tooLong(text: string): boolean {
+  return new TextEncoder().encode(text.trim()).length > 4000;
 }
 
 function writingDraftKey(wordId: number): string {
