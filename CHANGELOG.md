@@ -4,7 +4,19 @@ All notable changes to WordBrain are documented in this file. Format loosely fol
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.0] — 2026-09-05
+## [0.3.2] — 2026-12-31
+
+### Fixed
+
+- Daily learning: exhausted or empty sessions now close properly, pause is enforced, buried siblings are released, and prompt revisions stay in sync across reviews so later grading isn't rejected.
+- Review: active input is kept while paused or waiting, the next question is ready before input is accepted, and sessions can be resumed.
+- Lookup and words: changing the looked-up word no longer saves the previous word's meaning; classification is persisted before confirming, and bulk actions apply only to visible rows.
+- Writing: pending AI feedback can no longer overwrite another word's draft, and edited drafts and saved retries are protected.
+- Reader and EPUB: per-document drafts are preserved, missing chapters are reported, and chapter identities survive import.
+- Story, history, network, settings, onboarding and AI provider fixes, including rejecting empty or malformed structured AI output.
+- Developer ID signing and notarization for macOS builds.
+
+## [0.3.1] — 2026-12-30
 
 ### Added
 
