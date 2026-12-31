@@ -259,6 +259,14 @@ pub async fn save_material(input: &SaveMaterialInput) -> DbResult<SaveMaterialOu
 /// chapters (`parent_material_id IS NOT NULL`) are fetched separately via
 /// [`list_child_materials`] when the user opens the chapter picker.
 pub async fn list_materials_on_conn(conn: &Connection) -> DbResult<Vec<MaterialSummary>> {
+    list_material_summaries_on_conn(conn, false).await
+}
+
+/// Network filters and recommendations also address individual EPUB chapters.
+pub async fn list_material_summaries_on_conn(
+    conn: &Connection,
+    include_children: bool,
+) -> DbResult<Vec<MaterialSummary>> {
     let mut rows = conn
         .query(
             "SELECT m.id, m.title, m.source_kind, m.total_tokens, m.unique_tokens, \
@@ -273,9 +281,9 @@ pub async fn list_materials_on_conn(conn: &Connection) -> DbResult<Vec<MaterialS
                                   (SELECT 1 FROM known_names kn WHERE kn.name = w.lemma)), 0) \
                       AS unknown_count \
                FROM materials m \
-              WHERE m.parent_material_id IS NULL \
+              WHERE (?1 = 1 OR m.parent_material_id IS NULL) \
               ORDER BY m.created_at DESC",
-            (),
+            turso::params![i64::from(include_children)],
         )
         .await?;
 
@@ -298,9 +306,9 @@ pub async fn list_materials_on_conn(conn: &Connection) -> DbResult<Vec<MaterialS
     Ok(out)
 }
 
-pub async fn list_materials() -> DbResult<Vec<MaterialSummary>> {
+pub async fn list_materials(include_children: bool) -> DbResult<Vec<MaterialSummary>> {
     let conn = get_connection()?.lock().await;
-    list_materials_on_conn(&conn).await
+    list_material_summaries_on_conn(&conn, include_children).await
 }
 
 /// Chapters of a given book-level material, ordered by `chapter_index`.

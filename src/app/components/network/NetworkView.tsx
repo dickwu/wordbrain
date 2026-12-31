@@ -59,7 +59,7 @@ export function NetworkView({ refreshKey = 0, onOpenMaterial }: NetworkViewProps
       };
     }
     setLoading(true);
-    Promise.all([buildNetwork(500), listMaterials().catch(() => [] as MaterialSummary[])])
+    Promise.all([buildNetwork(500), listMaterials(true).catch(() => [] as MaterialSummary[])])
       .then(([net, mats]) => {
         if (cancelled) return;
         setPayload(net);

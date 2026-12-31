@@ -200,6 +200,14 @@ async fn alice_shaped_epub_imports_as_twelve_linked_chapters_within_budget() {
     assert_eq!(roots[0].source_kind, "epub");
     assert_eq!(roots[0].id, book_out.material_id);
 
+    let all = materials::list_material_summaries_on_conn(&conn, true)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), chapters.len() + 1);
+    assert!(all
+        .iter()
+        .any(|row| row.parent_material_id == Some(book_out.material_id)));
+
     // list_child_materials returns ≥ 12 chapters in `chapter_index` order.
     let children = materials::list_child_materials_on_conn(&conn, book_out.material_id)
         .await

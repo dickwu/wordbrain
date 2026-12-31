@@ -1,5 +1,5 @@
-import type { EpubChapter, MaterialSummary, SaveMaterialOutput } from '@/app/lib/ipc';
-import { listChildMaterials, saveMaterial, type SaveMaterialInput } from '@/app/lib/ipc';
+import type { EpubChapter, SaveMaterialOutput } from '@/app/lib/ipc';
+import { saveMaterial, type SaveMaterialInput } from '@/app/lib/ipc';
 import { buildMaterialInput } from '@/app/lib/material-builder';
 
 export interface EpubImportPayload {
@@ -14,16 +14,16 @@ export interface EpubChapterImportFailure {
   error: string;
 }
 
+export type SavedEpubChapter = EpubChapter & { materialId: number };
+
 export interface EpubImportResult {
   bookId: number;
-  savedChapters: MaterialSummary[];
-  pickerChapters: EpubChapter[];
+  pickerChapters: SavedEpubChapter[];
   failedChapters: EpubChapterImportFailure[];
 }
 
 interface EpubImportDeps {
   saveMaterial?: (input: SaveMaterialInput) => Promise<SaveMaterialOutput>;
-  listChildMaterials?: (bookId: number) => Promise<MaterialSummary[]>;
 }
 
 export async function saveEpubWithChapters(
@@ -31,7 +31,6 @@ export async function saveEpubWithChapters(
   deps: EpubImportDeps = {}
 ): Promise<EpubImportResult> {
   const save = deps.saveMaterial ?? saveMaterial;
-  const listChildren = deps.listChildMaterials ?? listChildMaterials;
   const { chapters, suggestedTitle, originPath } = payload;
   const aggregateRaw = chapters.map((c) => c.raw_text).join('\n\n');
   const bookInput = buildMaterialInput({
@@ -56,7 +55,7 @@ export async function saveEpubWithChapters(
   });
   const bookOut = await save(bookInput);
 
-  const successfulChapters: EpubChapter[] = [];
+  const pickerChapters: SavedEpubChapter[] = [];
   const failedChapters: EpubChapterImportFailure[] = [];
   for (const chapter of chapters) {
     try {
@@ -73,8 +72,8 @@ export async function saveEpubWithChapters(
       });
       chapterInput.parent_material_id = bookOut.material_id;
       chapterInput.chapter_index = chapter.index;
-      await save(chapterInput);
-      successfulChapters.push(chapter);
+      const saved = await save(chapterInput);
+      pickerChapters.push({ ...chapter, materialId: saved.material_id });
     } catch (err) {
       failedChapters.push({
         index: chapter.index,
@@ -84,20 +83,8 @@ export async function saveEpubWithChapters(
     }
   }
 
-  const savedChapters = await listChildren(bookOut.material_id).catch(() => []);
-  const savedIndexes = new Set(
-    savedChapters
-      .map((chapter) => chapter.chapter_index)
-      .filter((index): index is number => index !== null)
-  );
-  const pickerChapters =
-    savedIndexes.size > 0
-      ? successfulChapters.filter((chapter) => savedIndexes.has(chapter.index))
-      : successfulChapters;
-
   return {
     bookId: bookOut.material_id,
-    savedChapters,
     pickerChapters,
     failedChapters,
   };

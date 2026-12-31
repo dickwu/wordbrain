@@ -32,7 +32,11 @@ type SortKey = 'recent' | 'unknown' | 'length' | 'title';
 
 export function LibraryView({ refreshKey = 0, onOpen }: LibraryViewProps) {
   const { message } = AntApp.useApp();
-  const [materials, setMaterials] = useState<MaterialSummary[]>([]);
+  const [allMaterials, setMaterials] = useState<MaterialSummary[]>([]);
+  const materials = useMemo(
+    () => allMaterials.filter((m) => m.parent_material_id == null),
+    [allMaterials]
+  );
   const [recs, setRecs] = useState<RecommendedMaterial[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -50,7 +54,10 @@ export function LibraryView({ refreshKey = 0, onOpen }: LibraryViewProps) {
       };
     }
     setLoading(true);
-    Promise.all([listMaterials(), recommendNext(0.035, 5).catch(() => [] as RecommendedMaterial[])])
+    Promise.all([
+      listMaterials(true),
+      recommendNext(0.035, 5).catch(() => [] as RecommendedMaterial[]),
+    ])
       .then(([mats, next]) => {
         if (cancelled) return;
         setMaterials(mats);
@@ -68,10 +75,10 @@ export function LibraryView({ refreshKey = 0, onOpen }: LibraryViewProps) {
     };
   }, [refreshKey]);
 
-  const topPick = recs[0];
+  const topPick = recs.find((pick) => allMaterials.some((row) => row.id === pick.id));
   const topPickRow = useMemo(
-    () => (topPick ? materials.find((m) => m.id === topPick.id) : undefined),
-    [materials, topPick]
+    () => (topPick ? allMaterials.find((m) => m.id === topPick.id) : undefined),
+    [allMaterials, topPick]
   );
   const sweetCount = useMemo(
     () => materials.filter((m) => inSweetSpot(unknownRatioOf(m))).length,

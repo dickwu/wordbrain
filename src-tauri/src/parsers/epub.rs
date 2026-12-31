@@ -45,7 +45,18 @@ pub struct Chapter {
 /// documents, and copyright pages that the OPF spine happily includes.
 const MIN_CHAPTER_CHARS: usize = 200;
 
+#[derive(Debug, Serialize)]
+pub struct EpubReport {
+    pub chapters: Vec<Chapter>,
+    pub skipped_short: usize,
+    pub errors: Vec<String>,
+}
+
 pub fn parse_epub(path: &Path) -> Result<Vec<Chapter>, String> {
+    Ok(parse_epub_report(path)?.chapters)
+}
+
+pub fn parse_epub_report(path: &Path) -> Result<EpubReport, String> {
     let file =
         std::fs::File::open(path).map_err(|e| format!("open epub {}: {e}", path.display()))?;
     let mut archive =
@@ -61,8 +72,14 @@ pub fn parse_epub(path: &Path) -> Result<Vec<Chapter>, String> {
         .unwrap_or_default();
 
     let mut chapters: Vec<Chapter> = Vec::with_capacity(package.spine.len());
-    for idref in &package.spine {
+    let mut skipped_short = 0;
+    let mut errors = Vec::new();
+    for (index, idref) in package.spine.iter().enumerate() {
+        let position = index + 1;
         let Some(href) = package.manifest.get(idref) else {
+            errors.push(format!(
+                "Spine item {position}: missing or unsupported manifest entry {idref}"
+            ));
             continue;
         };
         let full = if base_dir.is_empty() {
@@ -74,11 +91,15 @@ pub fn parse_epub(path: &Path) -> Result<Vec<Chapter>, String> {
         let normalised = normalise_archive_path(&full);
         let html = match read_archive_string(&mut archive, &normalised) {
             Ok(s) => s,
-            Err(_) => continue, // tolerate missing nav/cover references
+            Err(error) => {
+                errors.push(format!("Spine item {position}: {error}"));
+                continue;
+            }
         };
         let (title, paragraphs) = extract_chapter(&html);
         let raw_text = paragraphs.join("\n\n");
         if raw_text.len() < MIN_CHAPTER_CHARS {
+            skipped_short += 1;
             continue;
         }
         let word_count = count_words(&raw_text);
@@ -97,7 +118,11 @@ pub fn parse_epub(path: &Path) -> Result<Vec<Chapter>, String> {
         });
     }
 
-    Ok(chapters)
+    Ok(EpubReport {
+        chapters,
+        skipped_short,
+        errors,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -550,7 +575,12 @@ mod tests {
             let mut manifest = String::from(
                 r#"<item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>"#,
             );
-            let mut spine = String::from(r#"<itemref idref="cover"/>"#);
+            manifest.push_str(
+                r#"<item id="missing" href="lost.xhtml" media-type="application/xhtml+xml"/>"#,
+            );
+            let mut spine = String::from(
+                r#"<itemref idref="cover"/><itemref idref="missing"/><itemref idref="unknown"/>"#,
+            );
             for i in 1..=10 {
                 manifest.push_str(&format!(
                     r#"<item id="c{i}" href="c{i}.xhtml" media-type="application/xhtml+xml"/>"#
@@ -581,7 +611,12 @@ mod tests {
             zip.finish().unwrap();
         }
 
-        let chapters = parse_epub(&epub_path).unwrap();
+        let report = parse_epub_report(&epub_path).unwrap();
+        assert_eq!(report.skipped_short, 1);
+        assert_eq!(report.errors.len(), 2);
+        assert!(report.errors[0].contains("lost.xhtml"));
+        assert!(report.errors[1].contains("unknown"));
+        let chapters = report.chapters;
         assert_eq!(
             chapters.len(),
             10,

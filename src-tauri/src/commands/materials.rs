@@ -8,7 +8,7 @@ use crate::db::materials::{
     MaterialCloseOutcome, MaterialForWord, MaterialFull, MaterialSummary, RecommendedMaterial,
     SaveMaterialInput, SaveMaterialOutput,
 };
-use crate::parsers::epub::Chapter;
+use crate::parsers::epub::EpubReport;
 
 /// Default `auto_exposure_threshold` — five closes before `unknown → learning`.
 /// Overridable via `settings` key `auto_exposure_threshold`.
@@ -22,8 +22,10 @@ pub async fn save_material(input: SaveMaterialInput) -> Result<SaveMaterialOutpu
 }
 
 #[tauri::command]
-pub async fn list_materials() -> Result<Vec<MaterialSummary>, String> {
-    db::materials::list_materials()
+pub async fn list_materials(
+    include_children: Option<bool>,
+) -> Result<Vec<MaterialSummary>, String> {
+    db::materials::list_materials(include_children.unwrap_or(false))
         .await
         .map_err(|e| format!("list_materials: {e}"))
 }
@@ -42,16 +44,16 @@ pub async fn load_material(material_id: i64) -> Result<Option<MaterialFull>, Str
         .map_err(|e| format!("load_material: {e}"))
 }
 
-/// Phase-5 — parse an EPUB on disk into a `Vec<Chapter>` for the chapter
+/// Phase-5 — parse an EPUB on disk into chapters and diagnostics for the chapter
 /// picker UI. Pure read; no DB side effects. Each chapter is returned to the
 /// frontend which tokenises + calls `save_material` per chapter with
 /// `parent_material_id` set to a parent book row the frontend created first.
 #[tauri::command]
-pub async fn parse_epub(path: String) -> Result<Vec<Chapter>, String> {
+pub async fn parse_epub(path: String) -> Result<EpubReport, String> {
     // Parsing is CPU-bound; hop to blocking so we never stall the tokio
     // runtime on a ~1 MB zip decompression.
     let p = PathBuf::from(path);
-    tokio::task::spawn_blocking(move || crate::parsers::epub::parse_epub(&p))
+    tokio::task::spawn_blocking(move || crate::parsers::epub::parse_epub_report(&p))
         .await
         .map_err(|e| format!("parse_epub join: {e}"))?
 }

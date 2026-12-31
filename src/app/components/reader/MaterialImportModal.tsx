@@ -18,7 +18,7 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { readTextFile } from '@tauri-apps/plugin-fs';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import type { UnlistenFn } from '@tauri-apps/api/event';
-import { isTauri, parseEpub, type EpubChapter } from '@/app/lib/ipc';
+import { isTauri, parseEpub, type EpubReport } from '@/app/lib/ipc';
 import { stripSrt, looksLikeSrt } from '@/app/lib/parsers/srt';
 
 const { TextArea } = Input;
@@ -39,10 +39,9 @@ export interface ImportedFile {
   sourceKind: 'file';
 }
 
-export interface ImportedEpub {
+export interface ImportedEpub extends EpubReport {
   originPath: string;
   suggestedTitle: string;
-  chapters: EpubChapter[];
 }
 
 interface MaterialImportModalProps {
@@ -77,14 +76,16 @@ export function MaterialImportModal({
       try {
         const lower = path.toLowerCase();
         if (EPUB_EXTS.some((e) => lower.endsWith(e))) {
-          const chapters = await parseEpub(path);
-          if (chapters.length === 0) {
-            throw new Error('EPUB contained no readable chapters.');
+          const report = await parseEpub(path);
+          if (report.chapters.length === 0) {
+            throw new Error(
+              `EPUB contained no readable chapters. ${report.skipped_short} short pages skipped. ${report.errors.slice(0, 3).join(' ')}`
+            );
           }
           onEpubPicked?.({
             originPath: path,
             suggestedTitle: deriveTitleFromPath(path),
-            chapters,
+            ...report,
           });
           return;
         }
