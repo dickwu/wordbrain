@@ -1,6 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { ComponentProps } from 'react';
 import { App as AntApp } from 'antd';
 import { DatabaseGate } from '@/app/components/common/DatabaseGate';
 import { ReaderPane } from '@/app/components/reader/ReaderPane';
@@ -97,7 +98,6 @@ function ReadyHome() {
   const dueCount = useSrsStore((s) => s.dueCount);
   const learningCount = useLearningStore((s) => s.learningCount);
   const [wizardOpen, setWizardOpen] = useState(false);
-  const prevMaterialRef = useRef<number | null>(null);
   const dailyLearning = useDailyLearning();
 
   // EPUB chapter-picker state. `activeBookId` is the `materials.id` of the
@@ -179,7 +179,7 @@ function ReadyHome() {
   }, []);
 
   // Reading records exposure independently of the user's word classification.
-  const closeMaterial = useCallback(
+  const recordReading = useCallback(
     async (materialId: number) => {
       if (!isTauri()) return;
       try {
@@ -192,16 +192,24 @@ function ReadyHome() {
     [message]
   );
 
-  useEffect(() => {
-    const prev = prevMaterialRef.current;
-    if (prev !== null && prev !== activeMaterialId) {
-      void closeMaterial(prev);
-    }
-    prevMaterialRef.current = activeMaterialId;
-  }, [activeMaterialId, closeMaterial]);
+  const saveReaderCopy = useCallback<NonNullable<ComponentProps<typeof ReaderPane>['onSaveCopy']>>(
+    async (raw, tiptapJson) => {
+      try {
+        await saveMaterial(buildMaterialInput({ raw, title: deriveTitle(raw), tiptapJson }));
+        setLibraryRefresh((n) => n + 1);
+        message.success('Saved a copy to Library.');
+        return true;
+      } catch (err) {
+        message.error(`Could not save copy: ${err}`);
+        return false;
+      }
+    },
+    [message]
+  );
 
   const onImportSubmit = useCallback(
     async (raw: string) => {
+      setActiveMaterialId(null);
       setReaderSeed(raw);
       setImportOpen(false);
       if (!isTauri()) {
@@ -226,6 +234,7 @@ function ReadyHome() {
   const onFilePicked = useCallback(
     async (payload: ImportedFile) => {
       setImportOpen(false);
+      setActiveMaterialId(null);
       setReaderSeed(payload.text);
       if (!isTauri()) {
         message.success(`Loaded ${payload.suggestedTitle} into reader`);
@@ -297,7 +306,7 @@ function ReadyHome() {
         if (pickerChapters && pickerChapters[index]) {
           setReaderSeed(pickerChapters[index].raw_text);
           const savedRow = pickerSaved?.[index];
-          if (savedRow) setActiveMaterialId(savedRow.id);
+          setActiveMaterialId(savedRow?.id ?? null);
           setView('reader');
           setPickerOpen(false);
           return;
@@ -455,7 +464,19 @@ function ReadyHome() {
   const renderView = () => {
     switch (view) {
       case 'reader':
-        return <ReaderView readerSeed={readerSeed} onLemmaDrill={setWordDrawerLemma} />;
+        return (
+          <ReaderView
+            initialContent={readerSeed}
+            materialId={activeMaterialId}
+            onRead={recordReading}
+            onRestoreScratch={(source) => {
+              setActiveMaterialId(null);
+              setReaderSeed(source);
+            }}
+            onSaveCopy={isTauri() ? saveReaderCopy : undefined}
+            onDrillLemma={setWordDrawerLemma}
+          />
+        );
       case 'learning':
         return renderLearningView();
       case 'review':
@@ -585,13 +606,7 @@ function ReadyHome() {
  * the existing Tiptap-backed `ReaderPane`. The pane itself keeps its in-place
  * decorations and word-card popover.
  */
-function ReaderView({
-  readerSeed,
-  onLemmaDrill,
-}: {
-  readerSeed: string;
-  onLemmaDrill: (lemma: string) => void;
-}) {
+function ReaderView(props: ComponentProps<typeof ReaderPane>) {
   return (
     <div className="page" style={{ maxWidth: 1080 }}>
       <div className="page-header">
@@ -606,7 +621,7 @@ function ReaderView({
           </p>
         </div>
       </div>
-      <ReaderPane initialContent={readerSeed} onDrillLemma={onLemmaDrill} />
+      <ReaderPane {...props} />
     </div>
   );
 }

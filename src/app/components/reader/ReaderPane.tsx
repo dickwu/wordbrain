@@ -1,9 +1,9 @@
 'use client';
 
-import { useEditor, EditorContent } from '@tiptap/react';
+import { useEditor, EditorContent, type JSONContent } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Placeholder from '@tiptap/extension-placeholder';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   WordHighlightExtension,
   wordHighlightPluginKey,
@@ -11,26 +11,100 @@ import {
   type WordHighlightClickPayload,
 } from './WordHighlightExtension';
 import { useWordStore, getReaderTokenState } from '@/app/stores/wordStore';
+import { recoveryStorageKey } from '@/app/lib/recovery-storage';
 import { lemmatize } from '@/app/lib/tokenizer';
 import { WordLookupModal, normalizeLookupQuery } from '@/app/components/dictionary/WordLookupModal';
 
 interface ReaderPaneProps {
   initialContent?: string;
+  materialId?: number | null;
+  onRead?: (id: number) => void;
+  onRestoreScratch?: (source: string) => void;
+  onSaveCopy?: (text: string, doc: JSONContent) => Promise<boolean>;
   placeholder?: string;
   /** Optional hook: called when the word card's "Related docs" button is clicked. */
   onDrillLemma?: (lemma: string) => void;
 }
 
-export function ReaderPane({
+// Keep editor state and undo history separate even for two identical texts.
+// An overwritten story may also reuse its material id with different text.
+export function ReaderPane(props: ReaderPaneProps) {
+  const key = recoveryStorageKey(`reader:${props.materialId ?? 'scratch'}`);
+  const source = props.initialContent ?? '';
+  const scratch = useMemo(() => {
+    const drafts = readDrafts(recoveryStorageKey('reader:scratch'));
+    if (props.materialId == null) drafts.delete(source);
+    return [...drafts.keys()];
+  }, [props.materialId, source]);
+  return (
+    <>
+      {props.onRestoreScratch &&
+        scratch.map((text) => (
+          <button
+            key={text}
+            className="btn ghost sm"
+            type="button"
+            onClick={() => props.onRestoreScratch?.(text)}
+          >
+            Restore draft · {text.trim().slice(0, 48) || 'Untitled'}
+          </button>
+        ))}
+      <ReaderDocument key={`${key}:${source}`} draftKey={key} {...props} />
+    </>
+  );
+}
+
+// Bucket versions by material, and keep unarchived texts independently
+// recoverable. Storage can be full or unavailable in private browsing.
+const volatileDrafts = new Map<string, Map<string, JSONContent>>();
+
+function readDrafts(key: string): Map<string, JSONContent> {
+  const memory = volatileDrafts.get(key);
+  if (memory) return new Map(memory);
+  try {
+    const rows = JSON.parse(localStorage.getItem(key) ?? '[]');
+    return new Map(
+      rows.filter(
+        ([source, doc]: [string, JSONContent]) => typeof source === 'string' && doc?.type === 'doc'
+      )
+    );
+  } catch {
+    return new Map();
+  }
+}
+
+function ReaderDocument({
+  draftKey: key,
+  materialId,
+  onRead,
+  onSaveCopy,
   initialContent = '',
   placeholder = 'Paste or type English text here — unknown words will be highlighted as you go.',
   onDrillLemma,
-}: ReaderPaneProps) {
+}: ReaderPaneProps & { draftKey: string }) {
   const [lookup, setLookup] = useState<WordHighlightClickPayload | null>(null);
-  const [dirty, setDirty] = useState(false);
+  const [drafts] = useState(() => readDrafts(key));
+  const [draft] = useState(() => drafts.get(initialContent));
+  const [dirty, setDirty] = useState(!!draft);
+  const [saving, setSaving] = useState(false);
+  const [temporary, setTemporary] = useState(volatileDrafts.has(key));
+  const recorded = useRef(false);
+  const storeDraft = (doc: JSONContent | null) => {
+    setDirty(!!doc);
+    if (doc) drafts.set(initialContent, doc);
+    else drafts.delete(initialContent);
+    try {
+      if (drafts.size) localStorage.setItem(key, JSON.stringify([...drafts]));
+      else localStorage.removeItem(key);
+      volatileDrafts.delete(key);
+      setTemporary(false);
+    } catch {
+      volatileDrafts.set(key, drafts);
+      setTemporary(true);
+    }
+  };
   const version = useWordStore((s) => s.version);
   const paintBudgetRef = useRef<number>(0);
-  const contentRef = useRef(initialContent);
 
   const editor = useEditor({
     extensions: [
@@ -41,7 +115,7 @@ export function ReaderPane({
         onClickUnknown: setLookup,
       }),
     ],
-    content: initialContent,
+    content: draft ?? initialContent,
     immediatelyRender: false,
     editorProps: {
       attributes: {
@@ -49,17 +123,34 @@ export function ReaderPane({
       },
     },
     onUpdate: ({ editor: instance }) => {
-      setDirty(instance.getText() !== contentRef.current);
+      storeDraft(instance.getJSON());
     },
   });
 
+  // Record on display, while IPC is still available. Imports which never
+  // mount Reader do not count. React's effect replay must not double-count.
   useEffect(() => {
-    if (!editor) return;
-    if (initialContent === contentRef.current) return;
-    contentRef.current = initialContent;
-    editor.commands.setContent(initialContent, { emitUpdate: false });
-    setDirty(false);
-  }, [editor, initialContent]);
+    if (!editor || materialId == null || !onRead || recorded.current) return;
+    recorded.current = true;
+    onRead(materialId);
+  }, [editor, materialId, onRead]);
+
+  function discard() {
+    editor?.commands.setContent(initialContent, { emitUpdate: false });
+    storeDraft(null);
+  }
+
+  async function saveCopy() {
+    if (!editor || !onSaveCopy || saving) return;
+    const doc = editor.state.doc;
+    setSaving(true);
+    try {
+      const saved = await onSaveCopy(editor.getText(), editor.getJSON());
+      if (saved && !editor.isDestroyed && editor.state.doc === doc) discard();
+    } finally {
+      setSaving(false);
+    }
+  }
 
   // Rebuild decorations whenever the known-set changes (mark-known mutations bump version).
   useEffect(() => {
@@ -103,8 +194,21 @@ export function ReaderPane({
   return (
     <div className="wb-reader-shell" onDoubleClick={openSelectedWord}>
       {dirty && (
-        <div className="wb-reader-dirty" role="status">
-          Unsaved reader edits
+        <div className="wb-reader-dirty" aria-live="polite">
+          {temporary ? 'Draft kept for this session only' : 'Local draft'}
+          {onSaveCopy && (
+            <button
+              type="button"
+              className="btn ghost sm"
+              disabled={saving || !editor || editor.isEmpty}
+              onClick={() => void saveCopy()}
+            >
+              Save a copy
+            </button>
+          )}
+          <button type="button" className="btn ghost sm" disabled={saving} onClick={discard}>
+            Discard edits
+          </button>
         </div>
       )}
       <EditorContent editor={editor} className="wb-reader-prose" />
