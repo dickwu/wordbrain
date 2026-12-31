@@ -93,6 +93,7 @@ interface ReviewSessionProps {
   dailyError?: string | null;
   onSubmitDailyAttempt?: (attempt: LearningAttemptSubmit) => void | Promise<void>;
   onSkipDailyItem?: (attempt: LearningAttemptSubmit) => void | Promise<void>;
+  onResumeDailySession?: () => void | Promise<void>;
   onPauseDailySession?: () => void | Promise<void>;
   onEnableFormRecall?: (item: LearningReviewItem) => void | Promise<void>;
   onRevealDailyItem?: (
@@ -111,6 +112,7 @@ export function ReviewSession({
   onSubmitDailyAttempt,
   onSkipDailyItem,
   onPauseDailySession,
+  onResumeDailySession,
   onEnableFormRecall,
   onRevealDailyItem,
 }: ReviewSessionProps = {}) {
@@ -123,6 +125,7 @@ export function ReviewSession({
         onSubmit={onSubmitDailyAttempt}
         onSkip={onSkipDailyItem}
         onPause={onPauseDailySession}
+        onResume={onResumeDailySession}
         onEnableFormRecall={onEnableFormRecall}
         onReveal={onRevealDailyItem}
         onDrillLemma={onDrillLemma}
@@ -147,6 +150,7 @@ function DailyReviewSession({
   onSubmit,
   onSkip,
   onPause,
+  onResume,
   onEnableFormRecall,
   onReveal,
   onDrillLemma,
@@ -156,15 +160,16 @@ function DailyReviewSession({
   error: string | null;
   onSubmit?: (attempt: LearningAttemptSubmit) => void | Promise<void>;
   onSkip?: (attempt: LearningAttemptSubmit) => void | Promise<void>;
+  onResume?: () => void | Promise<void>;
   onPause?: () => void | Promise<void>;
   onEnableFormRecall?: (item: LearningReviewItem) => void | Promise<void>;
   onReveal?: (sessionId: string, itemId: string, attemptId: string) => void | Promise<void>;
   onDrillLemma?: (lemma: string) => void;
 }) {
-  const [revealed, setRevealed] = useState(false);
+  const [localReveal, setLocalReveal] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [answerText, setAnswerText] = useState('');
   const [startedAt, setStartedAt] = useState(() => Date.now());
-  const [assisted, setAssisted] = useState(false);
   const [manualOutcome, setManualOutcome] = useState<'correct' | 'incorrect' | 'ambiguous' | null>(
     null
   );
@@ -173,36 +178,41 @@ function DailyReviewSession({
     () => session.items.filter((item) => item.status === 'pending'),
     [session.items]
   );
-  const current = useMemo(
-    () => pendingItems.find((item) => isReadyForReview(item, nowMs)) ?? null,
-    [nowMs, pendingItems]
-  );
-  const nextReadyItem = useMemo(
-    () =>
-      pendingItems
-        .filter((item) => isRecallActivity(item.activity) && item.due !== null && item.due > nowMs)
-        .sort((a, b) => (a.due ?? 0) - (b.due ?? 0))[0] ?? null,
-    [nowMs, pendingItems]
-  );
+  // A newly due or unburied sibling must not replace the question being answered.
+  const current =
+    pendingItems.find((item) => item.item_id === selectedId && isReadyForReview(item, nowMs)) ??
+    pendingItems.find((item) => isReadyForReview(item, nowMs)) ??
+    null;
+  const revealed = localReveal || Boolean(current?.revealed_before_answer);
+  const assisted = revealed || Boolean(current?.assisted);
+  const nextReadyAt = session.items.reduce<number | null>((earliest, item) => {
+    const readyAt =
+      item.status === 'buried'
+        ? Math.max(item.buried_until ?? nowMs, item.due ?? 0)
+        : item.status === 'pending' && !isReadyForReview(item, nowMs)
+          ? item.due
+          : null;
+    return readyAt === null ? earliest : Math.min(earliest ?? readyAt, readyAt);
+  }, null);
 
   useEffect(() => {
     setNowMs(Date.now());
   }, [session.session_id, session.updated_at, session.items]);
 
   useEffect(() => {
-    if (!nextReadyItem?.due) return;
-    const delay = Math.min(Math.max(0, nextReadyItem.due - nowMs), 60_000);
+    if (nextReadyAt === null || nextReadyAt <= nowMs) return;
+    const delay = Math.min(Math.max(0, nextReadyAt - nowMs), 60_000);
     const id = window.setTimeout(() => setNowMs(Date.now()), delay);
     return () => window.clearTimeout(id);
-  }, [nextReadyItem?.due, nowMs]);
+  }, [nextReadyAt, nowMs]);
 
   useEffect(() => {
-    setRevealed(Boolean(current?.revealed_before_answer));
+    setSelectedId(current?.item_id ?? null);
+    setLocalReveal(false);
     setAnswerText('');
     setStartedAt(Date.now());
-    setAssisted(Boolean(current?.assisted));
     setManualOutcome(null);
-  }, [current?.item_id, current?.attempt_id, current?.assisted, current?.revealed_before_answer]);
+  }, [session.session_id, current?.item_id, current?.attempt_id]);
 
   const baseAttempt = useCallback(
     (outcome: PracticeOutcome, rating: SrsRating | null): LearningAttemptSubmit | null => {
@@ -267,13 +277,32 @@ function DailyReviewSession({
     if (attempt) void (onSkip ?? onSubmit)?.(attempt);
   };
 
-  if (!current) {
-    const waitingForDue = Boolean(nextReadyItem);
-    const handledCount = countHandledItems(session.items);
-    const displayDueRemaining = Math.max(
-      session.due_remaining,
-      countUnresolvedDueItems(session.items, nowMs)
+  if (session.status === 'paused') {
+    return (
+      <div className="page" style={{ maxWidth: 760 }}>
+        <div className="card" style={{ padding: 40, textAlign: 'center' }}>
+          <h1 className="page-title">Session paused</h1>
+          {error && <Alert type="error" title="Resume failed" description={error} />}
+          <button
+            type="button"
+            className="btn primary sm"
+            disabled={submitting || !onResume}
+            onClick={() => void onResume?.()}
+          >
+            Resume session
+          </button>
+        </div>
+      </div>
     );
+  }
+
+  if (!current) {
+    const waitingForDue = nextReadyAt !== null;
+    const handledCount = countHandledItems(session.items);
+    const skipped = session.items.filter(
+      (item) =>
+        item.status === 'skipped' && isRecallActivity(item.activity) && item.reason !== 'new_target'
+    ).length;
     return (
       <div className="page" style={{ maxWidth: 760 }}>
         {error && (
@@ -295,9 +324,17 @@ function DailyReviewSession({
             {waitingForDue ? 'Next review ready soon' : 'Session finished'}
           </div>
           <div className="serif" style={{ color: 'var(--ink-3)', marginTop: 6 }}>
-            {waitingForDue && nextReadyItem?.due
-              ? `Ready in ${formatWait(nextReadyItem.due - nowMs)} · ${displayDueRemaining} due left`
-              : `${handledCount} of ${session.budget_task_count} session tasks handled · ${displayDueRemaining} due left`}
+            {waitingForDue
+              ? nextReadyAt > nowMs
+                ? `Ready in ${formatWait(nextReadyAt - nowMs)}`
+                : 'Checking availability…'
+              : `${handledCount} of ${session.budget_task_count} session tasks handled`}{' '}
+            · {session.due_remaining} reviews left in this session
+            {skipped > 0 && (
+              <div>
+                {skipped} skipped review{skipped === 1 ? '' : 's'} may still be due.
+              </div>
+            )}
           </div>
           {onPause && waitingForDue && (
             <button
@@ -346,7 +383,7 @@ function DailyReviewSession({
           </h1>
           <p className="page-sub">
             {session.completed_budget_count} of {session.budget_task_count} budget tasks complete;{' '}
-            {session.due_remaining} due task{session.due_remaining === 1 ? '' : 's'} remain.
+            {session.due_remaining} reviews left in this session.
           </p>
         </div>
         <div className="row gap-12">
@@ -390,7 +427,7 @@ function DailyReviewSession({
                 : 'Meaning recall'}
           </span>
           {!isContextCloze && <span className="chip">rev {current.prompt.card_revision}</span>}
-          {current.due && current.due <= Date.now() && <span className="chip">due now</span>}
+          {current.due && current.due <= nowMs && <span className="chip">due now</span>}
           <span className="chip">{formatDuration(current.estimated_ms)} budget</span>
           {current.prompt.prompt_version > 1 && (
             <span className="chip">prompt v{current.prompt.prompt_version}</span>
@@ -417,8 +454,8 @@ function DailyReviewSession({
             type="button"
             className="btn ghost sm"
             onClick={() => {
-              setAssisted(true);
-              setRevealed(true);
+              setLocalReveal(true);
+              setManualOutcome(null);
               void onReveal?.(session.session_id, current.item_id, current.attempt_id);
             }}
           >
@@ -553,17 +590,8 @@ function isReadyForReview(item: LearningReviewItem, nowMs: number): boolean {
 }
 
 function countHandledItems(items: LearningReviewItem[]): number {
-  return items.filter((item) => item.status !== 'pending' && item.status !== 'failed').length;
-}
-
-function countUnresolvedDueItems(items: LearningReviewItem[], nowMs: number): number {
   return items.filter(
-    (item) =>
-      isRecallActivity(item.activity) &&
-      item.reason !== 'new_target' &&
-      item.status !== 'completed' &&
-      item.due !== null &&
-      item.due <= nowMs
+    (item) => item.status !== 'pending' && item.status !== 'buried' && item.status !== 'failed'
   ).length;
 }
 

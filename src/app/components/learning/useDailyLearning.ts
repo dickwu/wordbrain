@@ -98,13 +98,7 @@ export function useDailyLearning(): UseDailyLearningResult {
     setError(null);
     try {
       const timezone = await resolveLearningTimezone(sessionTimezone);
-      const now = Date.now();
-      const next = await resumeLearningSession({
-        session_id: sessionId ?? null,
-        timezone,
-        now_ms: now,
-        learning_day: learningDay(now, timezone),
-      });
+      const next = await readSession(sessionId ?? null, timezone);
       setSession(next);
       return next;
     } catch (err) {
@@ -154,16 +148,34 @@ export function useDailyLearning(): UseDailyLearningResult {
   }, [reload]);
 
   useEffect(() => {
-    if (!session || session.status === 'completed' || !isTauri()) return;
+    if (!session || session.status === 'completed' || !isTauri() || loading || submitting) return;
+    const now = Date.now();
     const nextDue = session.items
-      .filter((item) => item.status === 'pending' && item.due !== null)
-      .map((item) => item.due as number)
-      .filter((due) => due > Date.now())
+      .map((item) =>
+        item.status === 'buried' ? item.buried_until : item.status === 'pending' ? item.due : null
+      )
+      .filter((due): due is number => typeof due === 'number' && due > now)
       .sort((a, b) => a - b)[0];
-    const delay = nextDue ? Math.min(Math.max(1000, nextDue - Date.now()), 60_000) : 60_000;
-    const id = window.setTimeout(() => void reload(session.session_id, session.timezone), delay);
-    return () => window.clearTimeout(id);
-  }, [reload, session]);
+    const delay = nextDue ? Math.min(Math.max(1000, nextDue - now), 60_000) : 60_000;
+    let cancelled = false;
+    const refresh = async () => {
+      try {
+        const next = await readSession(session.session_id, session.timezone);
+        // A foreground action or a changed session supersedes this poll.
+        if (!cancelled) setSession(next);
+      } catch (err) {
+        if (!cancelled) {
+          setError(String(err));
+          id = window.setTimeout(refresh, 60_000);
+        }
+      }
+    };
+    let id = window.setTimeout(refresh, delay);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(id);
+    };
+  }, [session, loading, submitting]);
 
   const start = useCallback(
     async (budgetMinutes: DailyBudgetMinutes) => {
@@ -368,8 +380,15 @@ export function useDailyLearning(): UseDailyLearningResult {
         occurred_at: now,
       };
       const outcome = await recordSessionItemEvent(input);
-      if (outcome.session) {
-        setSession(outcome.session);
+      const revealedSession = outcome.session;
+      if (revealedSession) {
+        setSession((current) =>
+          current?.session_id === sessionId &&
+          current.status === 'active' &&
+          findItem(current, itemId)?.status === 'pending'
+            ? revealedSession
+            : current
+        );
       }
     } catch (err) {
       setError(String(err));
@@ -394,6 +413,16 @@ export function useDailyLearning(): UseDailyLearningResult {
     captureTarget,
     enableFormRecallForItem,
   };
+}
+
+function readSession(sessionId: string | null, timezone: string) {
+  const now = Date.now();
+  return resumeLearningSession({
+    session_id: sessionId,
+    timezone,
+    now_ms: now,
+    learning_day: learningDay(now, timezone),
+  });
 }
 
 async function resolveLearningTimezone(sessionTimezone?: string | null): Promise<string> {
@@ -431,7 +460,9 @@ function isValidTimezone(timezone: string): boolean {
 
 function toPlanSummary(session: LearningSessionViewModel | null): DailyPlanSummary | null {
   if (!session) return null;
-  const pending = session.items.filter((item) => item.status === 'pending');
+  const pending = session.items.filter(
+    (item) => item.status === 'pending' || item.status === 'buried'
+  );
   const aggregate =
     session.aggregate ??
     ({
@@ -443,7 +474,12 @@ function toPlanSummary(session: LearningSessionViewModel | null): DailyPlanSumma
       due_remaining: session.due_remaining,
       overdue_count: pending.filter((item) => item.reason === 'overdue_review').length,
       unfinished_count: pending.length,
-      again_ready_count: pending.filter((item) => item.reason === 'due_learning').length,
+      again_ready_count: pending.filter(
+        (item) =>
+          item.status === 'pending' &&
+          item.reason === 'due_learning' &&
+          (item.due === null || item.due <= Date.now())
+      ).length,
       weak_old_count: pending.filter((item) => item.reason === 'old_weak').length,
       new_available_count: pending.filter((item) => item.reason === 'new_target').length,
       form_recall_enabled: session.items.some((item) => item.card_kind === 'form_recall'),
@@ -628,7 +664,9 @@ function readAggregate(session: LearningSessionPlan) {
     enriched.completed_budget_count ??
     session.items.filter((item) => item.status === 'completed').length;
   const budgetTaskCount = enriched.budget_task_count ?? Math.max(1, session.items.length);
-  const pending = session.items.filter((item) => item.status === 'pending');
+  const pending = session.items.filter(
+    (item) => item.status === 'pending' || item.status === 'buried'
+  );
   return {
     budget_minutes:
       enriched.budget_minutes ??
@@ -640,13 +678,18 @@ function readAggregate(session: LearningSessionPlan) {
     due_total:
       enriched.due_total ?? session.items.filter((item) => isDueReason(item.reason)).length,
     due_remaining:
-      enriched.due_remaining ??
-      session.items.filter((item) => item.status === 'pending' && isDueReason(item.reason)).length,
+      enriched.due_remaining ?? pending.filter((item) => isDueReason(item.reason)).length,
     overdue_count:
       enriched.overdue_count ?? pending.filter((item) => item.reason === 'overdue_review').length,
     unfinished_count: enriched.unfinished_count ?? pending.length,
     again_ready_count:
-      enriched.again_ready_count ?? pending.filter((item) => item.reason === 'due_learning').length,
+      enriched.again_ready_count ??
+      pending.filter(
+        (item) =>
+          item.status === 'pending' &&
+          item.reason === 'due_learning' &&
+          (item.due === null || item.due <= Date.now())
+      ).length,
     weak_old_count:
       enriched.weak_old_count ?? pending.filter((item) => item.reason === 'old_weak').length,
     new_available_count:

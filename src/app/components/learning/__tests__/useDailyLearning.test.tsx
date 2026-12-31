@@ -33,6 +33,7 @@ vi.mock('@/app/lib/ipc', () => ({
 
 import {
   addLearningCard,
+  pauseLearningSession,
   captureLearningTarget,
   recordPracticeAttempt,
   resumeLearningSession,
@@ -63,6 +64,7 @@ function Harness() {
   };
   return (
     <div>
+      <div data-testid="loading">{daily.loading ? 'loading' : 'ready'}</div>
       <div data-testid="status">{daily.dailySession?.status ?? 'none'}</div>
       <div data-testid="due-remaining">{daily.dailyPlan?.due_remaining ?? -1}</div>
       <div data-testid="revealed">
@@ -70,6 +72,9 @@ function Harness() {
       </div>
       <button type="button" onClick={() => void daily.start(10)}>
         start
+      </button>
+      <button type="button" onClick={() => void daily.pause()}>
+        pause
       </button>
       <button type="button" onClick={() => void daily.resume()}>
         resume
@@ -347,6 +352,51 @@ describe('useDailyLearning', () => {
       expect(client.getQueryState(['words', {}])?.isInvalidated).toBe(true);
     }
   );
+
+  it('does not reactivate a paused session when a late reveal resolves', async () => {
+    let finish!: () => void;
+    vi.mocked(recordSessionItemEvent).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () =>
+            resolve({ session: session(), status: 'recorded', operation_status: 'completed' });
+        })
+    );
+    vi.mocked(pauseLearningSession).mockResolvedValueOnce(session({ status: 'paused' }));
+    render(<Harness />);
+    await waitFor(() => expect(screen.getByTestId('status').textContent).toBe('active'));
+    await act(async () => screen.getByRole('button', { name: 'reveal' }).click());
+    await act(async () => screen.getByRole('button', { name: 'pause' }).click());
+    await act(async () => finish());
+    expect(screen.getByTestId('status').textContent).toBe('paused');
+  });
+
+  it('refreshes a buried item at its deadline without entering initial loading', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    try {
+      const item = session().items[0]!;
+      vi.mocked(resumeLearningSession)
+        .mockResolvedValueOnce(
+          session({
+            items: [{ ...item, status: 'buried', buried_until: now + 2500 }],
+          })
+        )
+        .mockImplementationOnce(() => new Promise(() => {}));
+      await act(async () => {
+        render(<Harness />);
+      });
+      expect(screen.getByTestId('status').textContent).toBe('active');
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2500);
+      });
+      expect(resumeLearningSession).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId('loading').textContent).toBe('ready');
+    } finally {
+      vi.mocked(resumeLearningSession).mockReset();
+      vi.useRealTimers();
+    }
+  });
 
   it('discards yesterday’s paused plan on resume', async () => {
     vi.mocked(resumeLearningSession)

@@ -227,6 +227,75 @@ describe('ReviewSession daily learning mode', () => {
     expect(screen.queryByText('lasting briefly')).toBeNull();
   });
 
+  it('keeps elapsed time and input when the reveal is acknowledged', () => {
+    vi.useFakeTimers();
+    const onSubmitDailyAttempt = vi.fn();
+    const plan = session();
+    const view = render(
+      <ReviewSession dailySession={plan} onSubmitDailyAttempt={onSubmitDailyAttempt} />
+    );
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'still here' } });
+    act(() => vi.advanceTimersByTime(2500));
+    fireEvent.click(screen.getByRole('button', { name: 'Show answer' }));
+    view.rerender(
+      <ReviewSession
+        dailySession={{
+          ...plan,
+          items: [{ ...plan.items[0]!, assisted: true, revealed_before_answer: true }],
+        }}
+        onSubmitDailyAttempt={onSubmitDailyAttempt}
+      />
+    );
+    expect(screen.getByDisplayValue('still here')).toBeDefined();
+    fireEvent.click(screen.getByRole('button', { name: /Again/ }));
+    expect(onSubmitDailyAttempt).toHaveBeenCalledWith(
+      expect.objectContaining({ duration_ms: 2500, answer_text: 'still here' })
+    );
+  });
+
+  it('does not switch away from an answer when an earlier item becomes due', () => {
+    vi.useFakeTimers();
+    const item = session().items[0]!;
+    const plan = session({
+      items: [{ ...item, item_id: 'earlier', lemma: 'earlier', due: Date.now() + 5000 }, item],
+    });
+    renderDaily({ dailySession: plan });
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'typing' } });
+    act(() => vi.advanceTimersByTime(5000));
+    expect(screen.getByDisplayValue('typing')).toBeDefined();
+    expect(screen.getByText('ephemeral')).toBeDefined();
+  });
+
+  it('only allows resuming a paused plan and keeps its draft', () => {
+    const onResume = vi.fn();
+    const plan = session();
+    const view = render(<ReviewSession dailySession={plan} />);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'typing' } });
+    view.rerender(
+      <ReviewSession dailySession={{ ...plan, status: 'paused' }} onResumeDailySession={onResume} />
+    );
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Show answer' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Resume session' }));
+    expect(onResume).toHaveBeenCalledOnce();
+    view.rerender(<ReviewSession dailySession={plan} />);
+    expect(screen.getByDisplayValue('typing')).toBeDefined();
+  });
+
+  it('waits for a buried sibling until the server restores it', () => {
+    vi.useFakeTimers();
+    const item = session().items[0]!;
+    renderDaily({
+      dailySession: session({
+        items: [{ ...item, status: 'buried', buried_until: Date.now() + 20_000 }],
+      }),
+    });
+    expect(screen.getByText(/Ready in 20s/)).toBeDefined();
+    act(() => vi.advanceTimersByTime(20_000));
+    expect(screen.queryByText('Session finished')).toBeNull();
+    expect(screen.queryByRole('textbox')).toBeNull();
+  });
+
   it('waits for a future-due recall item and renders it when ready', async () => {
     vi.useFakeTimers();
     const fixedNow = 1_800_000_000_000;
@@ -248,7 +317,7 @@ describe('ReviewSession daily learning mode', () => {
       });
 
       expect(screen.getByText('Next review ready soon')).toBeDefined();
-      expect(screen.getByText('Ready in 1 min · 4 due left')).toBeDefined();
+      expect(screen.getByText('Ready in 1 min · 4 reviews left in this session')).toBeDefined();
       expect(screen.queryByText('ephemeral')).toBeNull();
 
       act(() => {
@@ -524,8 +593,10 @@ describe('ReviewSession daily learning mode', () => {
     });
 
     expect(screen.getByText('Session finished')).toBeDefined();
-    expect(screen.getByText('2 of 2 session tasks handled · 2 due left')).toBeDefined();
-    expect(screen.queryByText('All due work complete')).toBeNull();
+    expect(
+      screen.getByText('2 of 2 session tasks handled · 0 reviews left in this session')
+    ).toBeDefined();
+    expect(screen.getByText(/2 skipped reviews may still be due/)).toBeDefined();
     expect(screen.queryByText('0 of 2 budget tasks complete · 0 due left')).toBeNull();
   });
 });

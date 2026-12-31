@@ -16,6 +16,7 @@ const STATS_FIXTURE = {
   known_count: 50,
   known_by_source: [{ source: 'seed_freq', count: 45 }],
   due_now: 3,
+  new_available_count: 2,
   scheduled_total: 12,
   reviews_by_day: Array.from({ length: 14 }, (_, i) => ({
     day_start_ms: i * 86_400_000,
@@ -117,7 +118,7 @@ describe('LearningView hub', () => {
   it('renders today stats, funnel counts and trail totals from learning_stats', async () => {
     await renderHub();
     expect(screen.getByText('3')).toBeDefined(); // due now
-    expect(screen.getByText('12 scheduled')).toBeDefined();
+    expect(screen.getByText('2 new among due cards · 12 scheduled')).toBeDefined();
     expect(screen.getByText(/unknown · 40/)).toBeDefined();
     expect(screen.getByText(/learning · 10/)).toBeDefined();
     expect(screen.getByText(/known · 50/)).toBeDefined();
@@ -170,7 +171,8 @@ describe('LearningView hub', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Start today' }));
 
     expect(screen.getByText('0 budget done')).toBeDefined();
-    expect(screen.getByText('19 due left')).toBeDefined();
+    expect(screen.getByText('19 reviews left in this session')).toBeDefined();
+    expect(screen.getByText('3 new in this session')).toBeDefined();
     expect(screen.getByText('2 Again ready')).toBeDefined();
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith('set_setting', {
@@ -181,7 +183,7 @@ describe('LearningView hub', () => {
     expect(onStartDailySession).toHaveBeenCalledWith(15);
   });
 
-  it('continues and pauses a resumable daily session', async () => {
+  it('offers resume without a second pause for a paused session', async () => {
     const onContinueDailySession = vi.fn();
     const onPauseDailySession = vi.fn();
     await renderHub({
@@ -208,11 +210,11 @@ describe('LearningView hub', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Resume session' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
+    expect(screen.queryByRole('button', { name: 'Pause' })).toBeNull();
 
     expect(screen.getByText('Continue: ephemeral')).toBeDefined();
     expect(onContinueDailySession).toHaveBeenCalled();
-    expect(onPauseDailySession).toHaveBeenCalled();
+    expect(onPauseDailySession).not.toHaveBeenCalled();
   });
 
   it('persists the opt-in form recall toggle through shared settings', async () => {

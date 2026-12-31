@@ -11,7 +11,8 @@ export type LearningActivity =
 export type LearningItemReason =
   'due_learning' | 'overdue_review' | 'due_review' | 'old_weak' | 'new_target' | 'optional_output';
 
-export type LearningItemStatus = 'pending' | 'completed' | 'skipped' | 'stale_revision' | 'failed';
+export type LearningItemStatus =
+  'pending' | 'buried' | 'completed' | 'skipped' | 'stale_revision' | 'failed';
 
 export type PracticeOutcome =
   | 'again'
@@ -64,6 +65,7 @@ export interface LearningPlanItem {
   estimated_ms: number;
   prompt: LearningPromptSnapshot | ContextClozePrompt;
   status: LearningItemStatus;
+  buried_until?: number | null;
   attempt_id?: string;
   card_snapshot?: PersistedCard | null;
   card?: PersistedCard | null;

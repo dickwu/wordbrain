@@ -184,7 +184,7 @@ export function LearningView({
             <StatCard
               label="Due now"
               value={stats.due_now}
-              hint={`${stats.scheduled_total} scheduled`}
+              hint={`${stats.new_available_count} new among due cards · ${stats.scheduled_total} scheduled`}
               accent={stats.due_now > 0}
               action={stats.due_now > 0 ? 'Start review' : 'Review queue'}
               onClick={() => onNavigate('review')}
@@ -461,7 +461,14 @@ function DailyPlanCard({
           </div>
           <div className="lv-daily-facts">
             <span className="chip">{completed} budget done</span>
-            <span className="chip">{plan?.due_remaining ?? fallbackDueNow} due left</span>
+            {plan ? (
+              <>
+                <span className="chip">{plan.due_remaining} reviews left in this session</span>
+                <span className="chip">{plan.new_available_count} new in this session</span>
+              </>
+            ) : (
+              <span className="chip">{fallbackDueNow} due across all cards</span>
+            )}
             <span className="chip">{plan?.overdue_count ?? 0} overdue</span>
             <span className="chip">{plan?.again_ready_count ?? 0} Again ready</span>
             <span className="chip">{plan?.weak_old_count ?? 0} weak old</span>
@@ -481,7 +488,7 @@ function DailyPlanCard({
           >
             {primaryLabel}
           </button>
-          {hasActiveSession && onPause && (
+          {plan?.status === 'active' && onPause && (
             <button type="button" className="btn ghost sm" onClick={() => void onPause()}>
               Pause
             </button>
